@@ -78,7 +78,7 @@ local function Defaults()
         -- lastFullScan = time() of the last whole-house snapshot, for its cooldown
         -- window = where you moved the window, away from the auction house
         -- auctionTab = true when the auction house last closed on this addon's tab
-        -- hotkey = the key for the shown tab's main button, like "SHIFT-F" (Window.lua)
+        -- mainKey = the hotkey, for the shown tab's main button, like "SHIFT-F" (Window.lua)
     }
 end
 
@@ -99,6 +99,10 @@ function addon:InitDB()
             end
         end
     end
+
+    -- The hotkey as saved before it moved to Options: its button took the
+    -- first key pressed, clicked or not.
+    db.hotkey = nil
 
     local now = time()
     for itemID, price in pairs(db.prices) do

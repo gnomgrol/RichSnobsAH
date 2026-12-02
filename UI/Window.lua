@@ -5,7 +5,8 @@
 -- a fourth tab of Blizzard's auction frame, after Buy, Sell and Auctions.
 -- Away from it, the left side is a window of its own that can be moved.
 -- Both show the same frames, moved to whichever is open. A hotkey of your
--- own clicks the main button of the tab you're on.
+-- own, set in the game's Options, clicks the main button of the tab you're
+-- on.
 
 local _, addon = ...
 local UI = addon.UI
@@ -56,9 +57,9 @@ local function HotkeyButton()
 end
 
 local function UpdateHotkey()
-    if InCombatLockdown() then return end
+    if not content or InCombatLockdown() then return end
     ClearOverrideBindings(content)
-    local key = addon.db.hotkey
+    local key = addon.db.mainKey
     local button = key and content:IsVisible() and HotkeyButton()
     if button then SetOverrideBindingClick(content, true, key, button:GetName()) end
 end
@@ -93,28 +94,25 @@ local MODIFIER_KEYS = { LSHIFT = true, RSHIFT = true, LCTRL = true, RCTRL = true
 -- The hotkey's own button: a click, then a key, with Alt, Ctrl or Shift as
 -- you like, sets it; Escape or another click keeps the one before, and a
 -- right-click clears it. The key's release ends the wait, so the press
--- can't also click the button it was just bound to.
+-- can't also click the button it was just bound to. Giving a frame a key
+-- script turns its keyboard on, and then it takes every key, so it's off but
+-- for the wait, which combat ends too.
 local function HotkeySetter(parent)
-    local button = UI.Button(parent, "", 150, 20)
-    button:SetNormalFontObject("GameFontNormalSmall")
-    button:SetHighlightFontObject("GameFontHighlightSmall")
+    local button = UI.Button(parent, "", 200, 22)
     button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    function button:Update()
-        local key = addon.db.hotkey
-        self:SetText(self.waiting and "Press a key..." or ("Hotkey: %s"):format(key and GetBindingText(key) or "none"))
-    end
-    local function Wait(self, waiting)
-        self.waiting, self.pressed, self.chord = waiting, nil, nil
-        self:EnableKeyboard(waiting)
-        self:Update()
+    local function Wait(waiting)
+        button.waiting, button.pressed, button.chord = waiting, nil, nil
+        button:EnableKeyboard(waiting)
+        local key = addon.db.mainKey
+        button:SetText(waiting and "Press a key..." or key and GetBindingText(key) or "Not bound")
     end
     button:SetScript("OnClick", function(self, mouseButton)
         if mouseButton == "RightButton" then
-            addon.db.hotkey = nil
+            addon.db.mainKey = nil
             UpdateHotkey()
-            Wait(self, false)
+            Wait(false)
         else
-            Wait(self, not self.waiting)
+            Wait(not self.waiting)
         end
     end)
     button:SetScript("OnKeyDown", function(self, key)
@@ -126,20 +124,42 @@ local function HotkeySetter(parent)
     button:SetScript("OnKeyUp", function(self, key)
         if key ~= self.pressed then return end
         if self.chord then
-            addon.db.hotkey = self.chord
+            addon.db.mainKey = self.chord
             UpdateHotkey()
         end
-        Wait(self, false)
+        Wait(false)
     end)
-    button:SetScript("OnHide", function(self) Wait(self, false) end)
+    button:SetScript("OnHide", function() Wait(false) end)
+    addon:On("PLAYER_REGEN_DISABLED", function() Wait(false) end)
     button:SetScript("OnEnter", function(self)
-        UI.Tooltip(self, "Hotkey", "Clicks the main button of the tab you're on",
+        UI.Tooltip(self, "Hotkey", "Clicks the main button of the RichSnobsAH tab you're on",
             "Click, then press a key; right-click clears it")
     end)
     button:SetScript("OnLeave", GameTooltip_Hide)
-    button:Update()
+    Wait(false)
     return button
 end
+
+-- The addon's page in the game's Options, under AddOns, laid out as the
+-- game's own: the title over a line, then a row, its button left of the
+-- middle. Options shows and hides it.
+addon:Listen("DB_READY", function()
+    local page = CreateFrame("Frame")
+    page:Hide()
+    local title = UI.Text(page, "GameFontHighlightHuge")
+    title:SetPoint("TOPLEFT", 7, -22)
+    title:SetText("RichSnobsAH")
+    local line = page:CreateTexture(nil, "ARTWORK")
+    line:SetAtlas("Options_HorizontalDivider", true)
+    line:SetPoint("TOP", 0, -50)
+    local label = UI.Text(page, "GameFontNormal")
+    label:SetPoint("LEFT", page, "TOPLEFT", 37, -78)
+    label:SetText("Hotkey")
+    page.hotkey = HotkeySetter(page)
+    page.hotkey:SetPoint("LEFT", page, "TOP", -80, -78)
+    local category = Settings.RegisterCanvasLayoutCategory(page, "RichSnobsAH")
+    Settings.RegisterAddOnCategory(category)
+end)
 
 local function UpdateStatus()
     if not frame then return end
@@ -278,8 +298,6 @@ local function Create()
     end
     frame.leftTabs = UI.Tabs(leftTabBar, { "Lists", "Queue", "Prices", "Sales", "Disenchant" }, ShowLeftTab)
     frame.leftTabs:Select(1)
-    frame.hotkey = HotkeySetter(leftTabBar)
-    frame.hotkey:SetPoint("RIGHT")
 
     -- The right side takes the tab's width left over.
     frame.right = CreateFrame("Frame", nil, content, "InsetFrameTemplate")
