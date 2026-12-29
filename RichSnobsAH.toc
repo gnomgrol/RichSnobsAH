@@ -4,6 +4,7 @@
 ## Author: Tove
 ## Version: 2.0.0
 ## SavedVariables: RichSnobsAHDB
+## OptionalDeps: Wuber
 ## IconTexture: Interface\Icons\INV_Misc_Coin_02
 ## AddonCompartmentFunc: RichSnobsAH_OnAddonCompartmentClick
 ## AddonCompartmentFuncOnEnter: RichSnobsAH_OnAddonCompartmentEnter
@@ -25,6 +26,7 @@ Disenchant.lua
 Professions.lua
 Vendor.lua
 Sales.lua
+Wuber.lua
 UI\Widgets.lua
 UI\ListPane.lua
 UI\QueuePane.lua
@@ -40,4 +42,5 @@ UI\DisenchantPane.lua
 UI\DisenchantBagsPane.lua
 UI\Window.lua
 UI\Tooltip.lua
+UI\WuberPanel.lua
 UI\Minimap.lua

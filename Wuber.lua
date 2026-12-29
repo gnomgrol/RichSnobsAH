@@ -1,0 +1,518 @@
+-- Wuber, the addon that sells summons, seen from the outside: the other
+-- drivers at your place with their prices, a match to the cheapest one, an
+-- alert when someone goes under you, a whisper that asks the cheaper ones to
+-- go up, who in your group isn't of your crew, and how long until the game
+-- marks you AFK, which makes Wuber show you as paused. The panel for it docks
+-- to Wuber's own window (UI\WuberPanel.lua).
+--
+-- Nothing of Wuber's is changed. It is read through its one global table
+-- (drivers, places and your own listing) and its saved settings (WuberDB),
+-- and the price is set with its /wuber price command. The rules copied here
+-- are those of Wuber 2.9.30: SETTLE from its Net/Beacons.lua, ShareLimit from
+-- its Net/DriverList.lua. A Wuber update can change them.
+
+local _, addon = ...
+
+local Wuber = {
+    rows = {},      -- the drivers at your place and you, in the order riders get them
+    place = nil,    -- the place's name
+    mine = nil,     -- your own row, nil without Wuber settings for this character
+    lowest = nil,   -- the cheapest other driver's row, which Match goes to; never a paused one
+    limit = nil,    -- the highest price that still shares riders with the cheapest
+    sharing = 0,    -- how many free drivers share them, you included
+    waiting = 0,    -- riders ahead or in line with the others here
+    elsewhere = 0,  -- how many drivers Wuber knows at other places
+}
+addon.Wuber = Wuber
+
+local SETTLE = 600       -- seconds until a lowered price counts in Wuber's order
+local UPDATE_EVERY = 3   -- seconds between two looks at the drivers
+local AFK_AFTER = 300    -- seconds without input until AFK, until yours is measured
+local AFK_WARNING = 60   -- seconds before it that the alert plays
+local ASK_AGAIN = 1800   -- seconds until the same driver can be asked to go up again
+local STATE_ORDER = { open = 1, busy = 2 } -- the rest, paused or closed, come after
+local UNDERCUT_SOUND = SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN or 5274
+local AFK_SOUND = SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959
+
+local said           -- what your Wuber tells riders now: dest, price, state, queue, ahead, seats, wuberHour; nil unlisted
+local myPrices = {}  -- { price, till }: what you asked before, for SETTLE seconds
+local prices = {}    -- [driver key] = { price, was, at }: their price, the one before and when it changed
+local told           -- the lowest price you were told of, or your own; nil starts anew
+local toldFor        -- your price then
+
+-- Values the game keeps secret from addons read as nil.
+local function Plain(value)
+    if issecretvalue and issecretvalue(value) then return nil end
+    return value
+end
+
+-- Wuber's key for you: your whole name in lower case. The game gives the
+-- surname as a second value: UnitName("player") is "Ana", "Smith".
+local function Me()
+    local key = type(_G.Wuber) == "table" and _G.Wuber.myKey
+    if type(key) == "string" and key ~= "?" then return key end
+    local first, surname = UnitName("player")
+    first, surname = Plain(first) or "", Plain(surname) or ""
+    return (surname ~= "" and first .. " " .. surname or first):lower()
+end
+
+local function Settings()
+    local chars = type(WuberDB) == "table" and WuberDB.chars
+    return type(chars) == "table" and chars[Me()] or nil
+end
+
+local function Alert(text, sound)
+    UIErrorsFrame:AddMessage(text, 1, 0.82, 0)
+    PlaySound(sound, "Master")
+end
+
+-- Calls a function of Wuber's by its path, as in Ask("Drive.NetBeacon").
+-- Nil when Wuber isn't there, has no such function or it fails.
+local function Ask(path, ...)
+    local at = _G.Wuber
+    for part in path:gmatch("[^.]+") do
+        if type(at) ~= "table" then return nil end
+        at = at[part]
+    end
+    if type(at) ~= "function" then return nil end
+    local ok, result = pcall(at, ...)
+    return ok and result or nil
+end
+
+--------------------------------------------------------------------------------
+-- What riders hear of you
+--------------------------------------------------------------------------------
+
+local function Listen()
+    local new = Ask("Drive.NetBeacon")
+    if type(new) ~= "table" then
+        said = nil
+        return
+    end
+    if said and said.dest ~= new.dest then
+        myPrices = {}
+    elseif said and said.price ~= new.price then
+        myPrices[#myPrices + 1] = { price = said.price, till = GetTime() }
+    end
+    said = new
+end
+
+-- The price riders' lists sort you at, and when that ends.
+local function MyOrder(price)
+    local now, order, till = GetTime(), price, nil
+    for i = #myPrices, 1, -1 do
+        local old = myPrices[i]
+        if now - old.till >= SETTLE then
+            table.remove(myPrices, i)
+        elseif old.price > order then
+            order, till = old.price, old.till + SETTLE
+        end
+    end
+    return order, till
+end
+
+-- Open, busy, paused, closed, or unlisted when you drive and Wuber still
+-- tells riders nothing.
+local function MyState(settings)
+    if settings.drive ~= true then return "closed" end
+    if settings.paused then return "paused" end
+    return said and said.state or "unlisted"
+end
+
+-- Where you summon to: as riders hear it, else as set in Wuber, else where
+-- you stand, by Wuber's name for it. The game's zone name is another one at
+-- some places: Burning Steppes on the slopes of Blackrock Mountain.
+local function Place(settings)
+    if said and (said.dest or "") ~= "" then return said.dest end
+    if settings and (settings.dest or "") ~= "" then return settings.dest end
+    return Ask("DestHere") or Plain(GetRealZoneText()) or ""
+end
+
+--------------------------------------------------------------------------------
+-- The drivers here
+--------------------------------------------------------------------------------
+
+-- Keeps what a driver asked before, from one look to the next.
+local function Track(driver)
+    local known = prices[driver.key]
+    if not known then
+        known = { price = driver.price }
+        prices[driver.key] = known
+    elseif known.price ~= driver.price then
+        known.was, known.price, known.at = known.price, driver.price, GetTime()
+    end
+    return known
+end
+
+local function Row(driver, known)
+    local order = math.max(driver.price, driver.orderPrice or 0)
+    return {
+        key = driver.key,
+        address = driver.addr or driver.name,
+        name = driver.name or driver.key,
+        price = driver.price,
+        order = order,
+        settles = order > driver.price and known.was == order and known.at + SETTLE or nil,
+        was = known.was,
+        changed = known.at,
+        state = driver.state,
+        riders = (driver.queue or 0) + (driver.ahead or 0),
+        seats = driver.seats,
+        hour = driver.wuberHour,
+        summon = driver.avgSummon,
+        summons = driver.rank,
+        note = driver.note,
+        heard = driver.heard,
+        version = driver.ver,
+        told = driver.told == true, -- known from other players' lists only
+    }
+end
+
+local function MyRow(settings)
+    local price = settings.price or 0
+    local order, settles = MyOrder(price)
+    return {
+        mine = true,
+        name = "You",
+        price = price,
+        order = order,
+        settles = settles,
+        state = MyState(settings),
+        manual = settings.paused, -- by your own Pause, not by Wuber's
+        riders = said and (said.queue or 0) + (said.ahead or 0) or 0,
+        seats = said and said.seats,
+        hour = said and said.wuberHour == true,
+    }
+end
+
+-- Wuber's booking button counts fares close to the cheapest as equal, and
+-- shares riders evenly among the free drivers asking them: up to 1g more, and
+-- up to half as much again, with the cheapest rounded up to a full step.
+local function ShareLimit(low)
+    local step = low < 10000 and 1000 or 2500
+    local from = math.ceil(low / step) * step
+    return math.max(low, math.min(from + 10000, math.floor(from * 1.5)))
+end
+
+local function Before(a, b)
+    local stateA, stateB = STATE_ORDER[a.state] or 3, STATE_ORDER[b.state] or 3
+    if stateA ~= stateB then return stateA < stateB end
+    if a.order ~= b.order then return a.order < b.order end
+    if a.price ~= b.price then return a.price < b.price end
+    return a.name < b.name
+end
+
+-- Tells you when the cheapest price here falls under yours. What was so
+-- before you opened, or before you changed your price, is no news.
+local function CheckUndercut()
+    local mine, low = Wuber.mine, Wuber.lowest
+    if not mine or mine.state ~= "open" then
+        told = nil
+        return
+    end
+    if toldFor ~= mine.price then told, toldFor = nil, mine.price end
+    local price = math.min(low and low.price or mine.price, mine.price)
+    if told and price < told and addon.db.wuber.alert then
+        local effect = "goes ahead of you"
+        if mine.price <= ShareLimit(price) then
+            effect = "you still share riders"
+        elseif low.order > low.price then
+            effect = "goes ahead of you in 10 min"
+        end
+        Alert(("%s undercut you: %s (%s)"):format(low.name, addon.Money(price, true), effect), UNDERCUT_SOUND)
+    end
+    told = price
+end
+
+-- Whether Wuber is there to be read.
+function Wuber:Available()
+    return type(_G.Wuber) == "table" and type(_G.Wuber.DriversSorted) == "function"
+end
+
+function Wuber:Update()
+    if not self:Available() then return end
+    local settings, me = Settings(), Me()
+    Listen()
+    local place = Place(settings)
+    local here = { [place:lower()] = true } -- [a place's name] = whether it is this one
+    local rows, lowest, waiting, elsewhere = {}, nil, 0, 0
+    -- The list Wuber's map and booking screen draw.
+    for _, driver in ipairs(Ask("DriversSorted") or {}) do
+        if driver.key ~= me and driver.price and not Ask("Drive.IsCrewKey", driver.key) then
+            local known = Track(driver)
+            local dest = (driver.dest or ""):lower()
+            if here[dest] == nil then here[dest] = Ask("GoesTo", driver.dest, place) == true end
+            if here[dest] then
+                local row = Row(driver, known)
+                rows[#rows + 1] = row
+                waiting = waiting + row.riders
+                -- A busy driver is back within minutes, but a paused one can't be
+                -- booked, and WUBER HOUR's price is a special one for that hour.
+                if STATE_ORDER[row.state] and not row.hour and (not lowest or row.price < lowest.price) then
+                    lowest = row
+                end
+            else
+                elsewhere = elsewhere + 1
+            end
+        end
+    end
+    local mine = settings and MyRow(settings)
+    if mine then rows[#rows + 1] = mine end
+    table.sort(rows, Before)
+
+    local low
+    for _, row in ipairs(rows) do
+        if row.state == "open" and not row.hour then low = math.min(low or row.order, row.order) end
+    end
+    local limit, sharing = low and ShareLimit(low), 0
+    for _, row in ipairs(rows) do
+        row.shares = limit ~= nil and row.state == "open" and not row.hour and row.riders == 0 and row.seats ~= 0
+            and row.order <= limit
+        if row.shares then sharing = sharing + 1 end
+    end
+
+    self.rows, self.place, self.mine, self.lowest = rows, place, mine, lowest
+    self.limit, self.sharing, self.waiting, self.elsewhere = limit, sharing, waiting, elsewhere
+    CheckUndercut()
+    addon:Fire("WUBER")
+end
+
+-- Sets your price to the cheapest other driver's here, up or down.
+function Wuber:Match()
+    self:Update()
+    local settings, low = Settings(), self.lowest
+    if not settings or not low or low.price == settings.price then return end
+    SlashCmdList.WUBER("price " .. addon.UI.PlainMoney(low.price):gsub(" ", ""))
+    if settings.price ~= low.price then
+        addon:Print("Wuber didn't take the price " .. addon.Money(low.price, true) .. ".")
+    end
+    self:Update()
+end
+
+--------------------------------------------------------------------------------
+-- Asking the others to go up
+--------------------------------------------------------------------------------
+
+local function Silver(price) return math.floor(price / 100 + 0.5) end
+
+-- "2g50", "3g" or "90s", as players type a price; copper is rounded off.
+local function Brief(price)
+    local silver = Silver(price)
+    local gold, rest = math.floor(silver / 100), silver % 100
+    if gold == 0 then return rest .. "s" end
+    return rest == 0 and gold .. "g" or ("%dg%02d"):format(gold, rest)
+end
+
+-- Drivers riders can book here at their normal price.
+local function Sells(row) return STATE_ORDER[row.state] ~= nil and not row.hour end
+
+-- Why this driver can't be asked to go up to your price now, or nil. The
+-- game takes no whisper from an addon in a fight.
+function Wuber:AskBlock(row)
+    local mine = self.mine
+    if not mine or not Sells(mine) then return "you're not open" end
+    if row.hour then return "in WUBER HOUR" end
+    if not Sells(row) then return "paused" end
+    if Silver(row.price) >= Silver(mine.price) then return "not cheaper than you" end
+    local wait = (addon.db.wuber.asked[row.key] or 0) + ASK_AGAIN - time()
+    if wait > 0 then return ("asked, again in %d min"):format(math.ceil(wait / 60)) end
+    if InCombatLockdown() or Ask("Restricted") then return "can't whisper right now" end
+end
+
+-- What a driver gets. The others' prices are a range when they differ, and
+-- that Wuber shares the riders anyway is only said while your price is one
+-- that does. The word "price" stays out: their Wuber reads whispers too, and
+-- would list you as a customer who asks for theirs.
+function Wuber:AskText(to)
+    local mine = self.mine.price
+    local low, high, others = mine, mine, 0
+    for _, row in ipairs(self.rows) do
+        if row ~= to and not row.mine and Sells(row) then
+            low, high, others = math.min(low, row.price), math.max(high, row.price), others + 1
+        end
+    end
+    local at = Brief(low)
+    if Brief(high) ~= at then at = at .. "-" .. Brief(high) end
+    local why = ""
+    if self.limit and mine <= self.limit then
+        why = ("wuber splits customers evenly up to %s anyway, "):format(Brief(self.limit))
+    end
+    if others == 0 then return ("hey, i have mine at %s. %scould you match me?"):format(at, why) end
+    return ("hey, the other wubers all have theirs at %s. %scould you match us?"):format(at, why)
+end
+
+-- Whispers the driver of this key, going by the prices of this moment.
+function Wuber:AskUp(key)
+    self:Update()
+    local asked = addon.db.wuber.asked
+    for other, at in pairs(asked) do
+        if time() - at >= ASK_AGAIN then asked[other] = nil end
+    end
+    for _, row in ipairs(self.rows) do
+        if row.key == key and not row.mine and not self:AskBlock(row) then
+            asked[key] = time()
+            C_ChatInfo.SendChatMessage(self:AskText(row), "WHISPER", nil, row.address)
+            return
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Your group and your rides
+--------------------------------------------------------------------------------
+
+-- Everyone in your group who isn't of your Wuber crew: { name, class, paid }.
+function Wuber:Customers()
+    local out = {}
+    for _, member in ipairs(Ask("Drive.Roster") or {}) do
+        if not Ask("Drive.IsCrewKey", member.key) then
+            local rider = Ask("Drive.Find", member.name)
+            out[#out + 1] = {
+                name = member.name,
+                class = member.class,
+                paid = type(rider) == "table" and rider.state == "paid",
+            }
+        end
+    end
+    return out
+end
+
+-- Seconds since your last paid ride, from Wuber's log; nil without one.
+function Wuber:SinceLastRide()
+    local drive = type(WuberDB) == "table" and WuberDB.drive
+    local rides = type(drive) == "table" and type(drive.log) == "table" and drive.log.rides
+    local last = type(rides) == "table" and rides[#rides]
+    local at = type(last) == "string" and tonumber(last:match("^%d+"))
+    return at and math.max(0, time() - at)
+end
+
+--------------------------------------------------------------------------------
+-- The button in Wuber's window
+--------------------------------------------------------------------------------
+
+-- A button made and explained as Wuber's own are, or nil when it can't.
+function Wuber:MakeButton(text, title, line)
+    local button = Ask("Theme.Pill", WuberFrame, text, "dark", 84, 32)
+    if button then Ask("Theme.Tip", button, title, line, "ANCHOR_BOTTOM") end
+    return button
+end
+
+-- Calls fn whenever Wuber shows another page.
+function Wuber:OnPage(fn) Ask("Listen", "PAGE", fn) end
+
+-- Where a button of ours fits: the round button of Wuber's to stand left of,
+-- "below" its window, or nil. Only the selling page leaves the top row empty,
+-- others have a title there. With Wuber kept narrow, even that page has its
+-- Sell/Raid switch in the row.
+function Wuber:ButtonSpot()
+    local kit = Ask("Mod", "UI.Kit")
+    local ui = type(kit) == "table" and kit.ui
+    if type(ui) ~= "table" or ui.tab ~= "Drive" or ui.settingsOpen or Ask("Driver.CurrentScreen") ~= "console" then
+        return nil
+    end
+    if (Ask("UI.HeadRoom") or 0) > 0 and (Ask("UI.HeadHit") or 0) > 0 then return "below" end
+    local fold = type(ui.phone) == "table" and ui.phone.fold
+    for _, button in ipairs({ fold or ui.close, ui.gear or ui.close, ui.close }) do
+        if button:IsShown() then return button end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- The time until AFK
+--------------------------------------------------------------------------------
+
+-- The game doesn't tell how long you've been idle, so your input is watched:
+-- keys, clicks and moving. Keys typed into a chat box aren't seen, so the
+-- timer can only be early. db.wuber.afkAfter is the shortest idle time the
+-- game marked you AFK after, once measured. Whether moving the mouse alone
+-- keeps you from it is found out as well: mouseCounts is true once it did,
+-- and false for good once it didn't.
+local lastInput, lastMouse = GetTime(), GetTime()
+local cursorX, cursorY
+local wasAFK, warned = false, false
+
+local function Input() lastInput = GetTime() end
+
+addon:On("GLOBAL_MOUSE_DOWN", Input)
+addon:On("GLOBAL_MOUSE_UP", Input)
+addon:On("PLAYER_STARTED_MOVING", Input)
+addon:On("PLAYER_STOPPED_MOVING", Input)
+
+-- A frame with a key script takes every key unless it passes them on, and
+-- that can't be set in combat. So the script comes last, and not at all when
+-- passing on didn't take.
+local keys
+local function WatchKeys()
+    if keys or InCombatLockdown() then return end
+    keys = CreateFrame("Frame", nil, UIParent)
+    if not keys.SetPropagateKeyboardInput then return end
+    keys:SetPropagateKeyboardInput(true)
+    local Passes = keys.DoesPropagateKeyboardInput or keys.GetPropagateKeyboardInput
+    if Passes and not Passes(keys) then return end
+    keys:SetScript("OnKeyDown", Input)
+end
+
+addon:Listen("LOGIN", WatchKeys)
+addon:On("PLAYER_REGEN_ENABLED", WatchKeys)
+
+function Wuber:IsAFK()
+    return Plain(UnitIsAFK("player")) == true
+end
+
+local function Idle()
+    return GetTime() - (addon.db.wuber.mouseCounts and math.max(lastInput, lastMouse) or lastInput)
+end
+
+function Wuber:AFKAfter()
+    return addon.db.wuber.afkAfter or AFK_AFTER
+end
+
+-- Seconds until the game marks you AFK, 0 when it is due.
+function Wuber:UntilAFK()
+    return math.max(0, self:AFKAfter() - Idle())
+end
+
+local function CheckAFK()
+    local db, now, afk = addon.db.wuber, GetTime(), Wuber:IsAFK()
+    local x, y = GetCursorPosition()
+    if x ~= cursorX or y ~= cursorY then cursorX, cursorY, lastMouse = x, y, now end
+
+    if afk and not wasAFK then
+        local idle = now - lastInput
+        if db.mouseCounts ~= false and now - lastMouse < 200 and idle >= 200 then
+            db.mouseCounts = false
+        end
+        -- Less than this was typed: /afk.
+        if Idle() >= 200 then db.afkAfter = math.min(db.afkAfter or 600, math.floor(Idle())) end
+    elseif not afk and db.mouseCounts == nil and now - lastInput > Wuber:AFKAfter() + 30
+        and lastMouse - lastInput > 60 then
+        db.mouseCounts = true
+    end
+    wasAFK = afk
+
+    local left = Wuber:UntilAFK()
+    if left > AFK_WARNING then
+        warned = false
+    elseif not warned and not afk then
+        warned = true
+        local settings = Settings()
+        if db.afkAlert and settings and settings.drive and not settings.paused then
+            Alert(("AFK in %d s: Wuber will pause you. Press a key."):format(math.floor(left)), AFK_SOUND)
+        end
+    end
+end
+
+addon:Listen("LOGIN", function()
+    local sinceUpdate = 0
+    C_Timer.NewTicker(1, function()
+        if not Wuber:Available() then return end
+        CheckAFK()
+        sinceUpdate = sinceUpdate + 1
+        if sinceUpdate >= UPDATE_EVERY then
+            sinceUpdate = 0
+            Wuber:Update()
+        else
+            addon:Fire("WUBER_TICK")
+        end
+    end)
+end)

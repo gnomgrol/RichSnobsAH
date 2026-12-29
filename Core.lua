@@ -175,6 +175,8 @@ SlashCmdList.RICHSNOBSAH = function(message)
     message = strtrim(message or ""):lower()
     if message == "minimap" then
         addon:ToggleMinimapButton()
+    elseif message == "wuber" then
+        addon:ToggleWuberPanel()
     else
         addon:Toggle()
     end

@@ -75,6 +75,12 @@ local function Defaults()
                            -- many, the materials they gave ([itemID] = n), what you paid at the
                            -- auction house for paidFor of them, and the last ten as
                            -- { t, itemID, materials } (Disenchant.lua)
+        wuber = { hidden = false, alert = true, afkAlert = true, asked = {} },
+                           -- the panel at Wuber's window: hidden by its X, and whether its alerts
+                           -- play, for being undercut and before AFK; asked[driver] = when you
+                           -- last whispered them to go up; also, once found out:
+                           -- afkAfter = the idle seconds the game marks you AFK after, and
+                           -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
         -- lastFullScan = time() of the last whole-house snapshot, for its cooldown
         -- window = where you moved the window, away from the auction house
         -- auctionTab = true when the auction house last closed on this addon's tab
