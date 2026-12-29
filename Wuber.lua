@@ -1,5 +1,5 @@
 -- Wuber, the addon that sells summons, seen from the outside: the other
--- drivers at your place with their prices, a match to the cheapest one, an
+-- drivers at your place with their prices, a match to one of them, an
 -- alert when someone goes under you, a whisper that asks the cheaper ones to
 -- go up, who in your group isn't of your crew, and how long until the game
 -- marks you AFK, which makes Wuber show you as paused. The panel for it docks
@@ -20,6 +20,7 @@ local Wuber = {
     lowest = nil,   -- the cheapest other driver's row, which Match goes to; never a paused one
     limit = nil,    -- the highest price that still shares riders with the cheapest
     sharing = 0,    -- how many free drivers share them, you included
+    ahead = nil,    -- a driver riders get before you at any price: a VIG, one in WUBER HOUR, a founder
     waiting = 0,    -- riders ahead or in line with the others here
     elsewhere = 0,  -- how many drivers Wuber knows at other places
 }
@@ -144,6 +145,14 @@ local function Track(driver)
     return known
 end
 
+-- Whom a booking asks before it looks at prices, lowest first: drivers in
+-- WUBER HOUR, then VIGs who are free and within the rider's own limit (10g
+-- unless changed), then everybody else, who are 4. VIGs are characters the
+-- maker of Wuber picks.
+local function Standing(driver)
+    return Ask("VigStanding", driver) or driver.wuberHour and 2 or 4
+end
+
 local function Row(driver, known)
     local order = math.max(driver.price, driver.orderPrice or 0)
     return {
@@ -159,6 +168,9 @@ local function Row(driver, known)
         riders = (driver.queue or 0) + (driver.ahead or 0),
         seats = driver.seats,
         hour = driver.wuberHour,
+        standing = Standing(driver),
+        vig = Ask("IsVig", driver.key) == true,
+        founder = driver.creator == true,
         summon = driver.avgSummon,
         summons = driver.rank,
         note = driver.note,
@@ -171,8 +183,18 @@ end
 local function MyRow(settings)
     local price = settings.price or 0
     local order, settles = MyOrder(price)
+    local heard = said or {}
     return {
         mine = true,
+        standing = Standing({
+            key = Me(),
+            price = price,
+            state = heard.state,
+            queue = heard.queue,
+            ahead = heard.ahead,
+            seats = heard.seats,
+            wuberHour = heard.wuberHour,
+        }),
         name = "You",
         price = price,
         order = order,
@@ -197,8 +219,10 @@ end
 local function Before(a, b)
     local stateA, stateB = STATE_ORDER[a.state] or 3, STATE_ORDER[b.state] or 3
     if stateA ~= stateB then return stateA < stateB end
+    if a.standing ~= b.standing then return a.standing < b.standing end
     if a.order ~= b.order then return a.order < b.order end
     if a.price ~= b.price then return a.price < b.price end
+    if a.founder ~= b.founder then return a.founder == true end
     return a.name < b.name
 end
 
@@ -214,9 +238,10 @@ local function CheckUndercut()
     local price = math.min(low and low.price or mine.price, mine.price)
     if told and price < told and addon.db.wuber.alert then
         local effect = "goes ahead of you"
-        if mine.price <= ShareLimit(price) then
+        local equals = low.standing >= mine.standing and not low.founder
+        if equals and mine.price <= ShareLimit(price) then
             effect = "you still share riders"
-        elseif low.order > low.price then
+        elseif equals and low.order > low.price then
             effect = "goes ahead of you in 10 min"
         end
         Alert(("%s undercut you: %s (%s)"):format(low.name, addon.Money(price, true), effect), UNDERCUT_SOUND)
@@ -260,31 +285,41 @@ function Wuber:Update()
     if mine then rows[#rows + 1] = mine end
     table.sort(rows, Before)
 
-    local low
+    -- Prices are only compared among drivers of one standing.
+    local standing, low = mine and mine.standing or 4, nil
     for _, row in ipairs(rows) do
-        if row.state == "open" and not row.hour then low = math.min(low or row.order, row.order) end
+        if row.state == "open" and row.standing == standing then low = math.min(low or row.order, row.order) end
     end
-    local limit, sharing = low and ShareLimit(low), 0
+    local limit, sharing, ahead = low and ShareLimit(low), 0, nil
     for _, row in ipairs(rows) do
-        row.shares = limit ~= nil and row.state == "open" and not row.hour and row.riders == 0 and row.seats ~= 0
-            and row.order <= limit
-        if row.shares then sharing = sharing + 1 end
+        if row.state == "open" then
+            local even = row.standing == standing and row.riders == 0 and row.seats ~= 0 and row.order <= limit
+            -- A founder shares like the others, but not as the cheapest: then
+            -- riders get them first.
+            local leads = even and row.founder == true and row.order == low
+            row.shares = even and not leads
+            if row.shares then sharing = sharing + 1 end
+            if not ahead and (leads or row.standing < standing) then ahead = row end
+        end
     end
 
     self.rows, self.place, self.mine, self.lowest = rows, place, mine, lowest
-    self.limit, self.sharing, self.waiting, self.elsewhere = limit, sharing, waiting, elsewhere
+    self.limit, self.sharing, self.ahead = limit, sharing, ahead
+    self.waiting, self.elsewhere = waiting, elsewhere
     CheckUndercut()
     addon:Fire("WUBER")
 end
 
--- Sets your price to the cheapest other driver's here, up or down.
-function Wuber:Match()
+-- Sets your price, up or down: to this one, or to the cheapest other
+-- driver's here.
+function Wuber:Match(price)
     self:Update()
-    local settings, low = Settings(), self.lowest
-    if not settings or not low or low.price == settings.price then return end
-    SlashCmdList.WUBER("price " .. addon.UI.PlainMoney(low.price):gsub(" ", ""))
-    if settings.price ~= low.price then
-        addon:Print("Wuber didn't take the price " .. addon.Money(low.price, true) .. ".")
+    local settings = Settings()
+    price = price or self.lowest and self.lowest.price
+    if not settings or not price or price == settings.price then return end
+    SlashCmdList.WUBER("price " .. addon.UI.PlainMoney(price):gsub(" ", ""))
+    if settings.price ~= price then
+        addon:Print("Wuber didn't take the price " .. addon.Money(price, true) .. ".")
     end
     self:Update()
 end
