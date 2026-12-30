@@ -2,14 +2,16 @@
 -- drivers at your place with their prices, a match to one of them, an
 -- alert when someone goes under you, a whisper that asks the cheaper ones to
 -- go up, who in your group isn't of your crew, and how long until the game
--- marks you AFK, which makes Wuber show you as paused. The panel for it docks
--- to Wuber's own window (UI\WuberPanel.lua).
+-- marks you AFK, which makes Wuber show you as paused. It also works out
+-- when a price you lowered counts, and when moving between places would get
+-- you paused. The panel for it docks to Wuber's own window (UI\WuberPanel.lua).
 --
 -- Nothing of Wuber's is changed. It is read through its one global table
 -- (drivers, places and your own listing) and its saved settings (WuberDB),
 -- and the price is set with its /wuber price command. The rules copied here
--- are those of Wuber 2.9.30: SETTLE from its Net/Beacons.lua, ShareLimit from
--- its Net/DriverList.lua. A Wuber update can change them.
+-- are those of Wuber 2.9.30, the same in 2.9.33: what riders remember of you
+-- from its Net/Beacons.lua, ShareLimit from its Net/DriverList.lua. A Wuber
+-- update can change them.
 
 local _, addon = ...
 
@@ -23,6 +25,8 @@ local Wuber = {
     ahead = nil,    -- a driver riders get before you at any price: a VIG, one in WUBER HOUR, a founder
     waiting = 0,    -- riders ahead or in line with the others here
     elsewhere = 0,  -- how many drivers Wuber knows at other places
+    returns = nil,  -- names of places where being open again gets you shown as paused
+    returnsUntil = nil, -- when that ends
 }
 addon.Wuber = Wuber
 
@@ -35,8 +39,18 @@ local STATE_ORDER = { open = 1, busy = 2 } -- the rest, paused or closed, come a
 local UNDERCUT_SOUND = SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN or 5274
 local AFK_SOUND = SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959
 
+-- What riders remember of you.
+local PRICE_SLIP = 60     -- seconds within which a raised price can be lowered again without a wait
+local PRICE_KEEP = 720    -- seconds without a word of yours until your prices are forgotten
+local PLACE_FAR = 3500    -- yards between two places from which on going there is a move
+local PLACE_ZONE = 3000   -- how far a zone reaches whose map isn't known
+local PLACE_WINDOW = 1800 -- seconds a move counts
+local PLACE_MOVES = 24    -- moves remembered
+local PLACE_RETURNS = 3   -- moves back to an earlier place that are too many
+local PLACE_PAUSE = 900   -- seconds the pause lasts from your last move on
+local FEWEST_MOVES = 9    -- fewer never get you paused
+
 local said           -- what your Wuber tells riders now: dest, price, state, queue, ahead, seats, wuberHour; nil unlisted
-local myPrices = {}  -- { price, till }: what you asked before, for SETTLE seconds
 local prices = {}    -- [driver key] = { price, was, at }: their price, the one before and when it changed
 local told           -- the lowest price you were told of, or your own; nil starts anew
 local toldFor        -- your price then
@@ -67,6 +81,10 @@ local function Alert(text, sound)
     PlaySound(sound, "Master")
 end
 
+local function Results(ok, ...)
+    if ok then return ... end
+end
+
 -- Calls a function of Wuber's by its path, as in Ask("Drive.NetBeacon").
 -- Nil when Wuber isn't there, has no such function or it fails.
 local function Ask(path, ...)
@@ -76,8 +94,242 @@ local function Ask(path, ...)
         at = at[part]
     end
     if type(at) ~= "function" then return nil end
-    local ok, result = pcall(at, ...)
-    return ok and result or nil
+    return Results(pcall(at, ...))
+end
+
+--------------------------------------------------------------------------------
+-- What riders remember of you
+--------------------------------------------------------------------------------
+
+-- Riders' copies of Wuber keep the prices you asked and your moves from place
+-- to place: they sort you at the old price for a while after you lower it,
+-- and show you as paused once you go back and forth too much. Both are worked
+-- out here as they do it and saved, as riders remember them through your
+-- /reload. StandsAt and SayPrice, IsRound and NotePlace are the functions of
+-- nearly the same names in Wuber's Net/Beacons.lua.
+--
+-- That is what a rider knows who heard all you said. One who came online later
+-- knows less, so to them you may not be paused; nor are you to riders who have
+-- you as a favourite, a raincheck of yours or a ride with you.
+
+-- { key, price, places } of the character you're on.
+local function Record()
+    local db, key = addon.db.wuber, Me()
+    if not db.heard or db.heard.key ~= key then db.heard = { key = key } end
+    return db.heard
+end
+
+-- The price a record is sorted at, and when its own price counts at last; nil
+-- when it does already.
+local function StandsAt(r, now)
+    local top, till = r.price, nil
+    for _, old in ipairs(r) do
+        if old.price > r.price and now - old.till < SETTLE and not (r.free and old.till <= r.free) then
+            top, till = math.max(top, old.price), math.max(till or 0, old.till + SETTLE)
+        end
+    end
+    return top, till
+end
+
+-- r: price, place, since (when it came), changed (the last change), calm (no
+-- change for a while before it), hop and free (the last change of place, and
+-- up to when it made riders forget), at (last heard), and the older prices as
+-- { price, from, till }.
+local function SayPrice(r, price, place, now)
+    local moved = place ~= r.place and not Ask("SamePlace", place, r.place)
+    local fresh = moved and not (r.hop and now - r.hop < SETTLE)
+    if price ~= r.price or fresh then
+        local slip = price < r.price and not moved and r.calm and now - r.since <= PRICE_SLIP
+        if not slip then
+            local last = r[#r]
+            if last and now - last.from < 60 and not (r.free and last.from <= r.free) then
+                last.price, last.till = math.max(last.price, r.price), now
+            else
+                while r[1] and now - r[1].till >= SETTLE do table.remove(r, 1) end
+                r[#r + 1] = { price = r.price, from = now, till = now }
+            end
+        end
+        r.calm = fresh or not (r.changed and now - r.changed < SETTLE)
+        if price ~= r.price then r.changed = now end
+        r.price, r.since = price, now
+    end
+    if moved then r.hop, r.free = now, fresh and now or nil end
+    r.place, r.at = place, now
+end
+
+-- said: your listing as Wuber tells it to riders. WUBER HOUR's price is kept
+-- apart from your usual one, which waits until the hour is over.
+function Wuber:HearPrice(said)
+    local record, now = Record(), time()
+    local r = record.price
+    if r and now - r.at > PRICE_KEEP then r = nil end
+    if said.wuberHour then
+        if r then r.at = now end
+    elseif r then
+        SayPrice(r, said.price, said.dest, now)
+    else
+        r = { price = said.price, place = said.dest, since = now, at = now, calm = true }
+    end
+    record.price = r
+end
+
+-- The price riders sort you at when you ask this one, and when this one counts.
+function Wuber:OrderPrice(price)
+    local r, now = Record().price, time()
+    if not r or now - r.at > PRICE_KEEP then return price end
+    local top, till = StandsAt(r, now)
+    if not till or top <= price then return price end
+    return top, till - now + GetTime()
+end
+
+local spots = {} -- [a place's name] = { name, continent, x, y, reach }, once known
+
+-- Where a place is and how far it reaches; nil when Wuber doesn't know it.
+local function Spot(name)
+    local place = Ask("ExactPlace", name or "")
+    if not place then return nil end
+    if spots[place.name] then return spots[place.name] end
+    local continent, x, y = Ask("PlaceWorld", place)
+    local reach = 0
+    if place.kind == "zone" then
+        local _, cornerX, cornerY = Ask("WorldPos", place.mapID, 0, 0)
+        reach = continent and cornerX and math.sqrt((cornerX - x) ^ 2 + (cornerY - y) ^ 2) or PLACE_ZONE
+        for _, town in ipairs(continent and {} or _G.Wuber.PLACES or {}) do
+            if town.zone == place.name and not continent then continent, x, y = Ask("PlaceWorld", town) end
+        end
+    end
+    if continent then
+        spots[place.name] = { name = place.name, continent = continent, x = x, y = y, reach = reach }
+    end
+    return spots[place.name]
+end
+
+local function FarApart(nameA, nameB)
+    local a, b = Spot(nameA), Spot(nameB)
+    if not a or not b then return false end
+    return a.continent ~= b.continent
+        or math.sqrt((a.x - b.x) ^ 2 + (a.y - b.y) ^ 2) - a.reach - b.reach >= PLACE_FAR
+end
+
+-- Whether these moves are too many: whichever one place is taken for your
+-- base, enough returns don't touch it, and not all between the same two.
+local function IsRound(r)
+    local nodes, named, returns = { [r[1].from] = true }, {}, {}
+    for _, move in ipairs(r) do
+        named[move.left] = true
+        if named[move.named] then returns[#returns + 1] = move end
+        named[move.named], nodes[move.to] = true, true
+    end
+    for base in pairs(nodes) do
+        local count, first, other = 0, nil, false
+        for _, move in ipairs(returns) do
+            if move.from ~= base and move.to ~= base then
+                count, first = count + 1, first or move
+                other = other or not (move.from == first.from and move.to == first.to
+                    or move.from == first.to and move.to == first.from)
+            end
+        end
+        if count < PLACE_RETURNS or not other then return false end
+    end
+    return true
+end
+
+-- You're open at dest now. r: dest, named (its place), spot (where this stay
+-- began), node (the same among the moves, where places near each other are
+-- one), at, movedAt, roams (paused for it), and the moves as { t, from, to,
+-- left, named }. Returns r, a new one at your first word.
+local function NotePlace(r, dest, now)
+    if r then r.at = now end
+    local spot = not (r and r.dest == dest) and Spot(dest)
+    if not spot then return r end
+    local name = spot.name
+    if not r then return { dest = dest, named = name, spot = name, node = name, at = now } end
+    local left = r.named
+    r.dest, r.named = dest, name
+    if not FarApart(r.spot, name) then return r end
+    while r[1] and (now - r[1].t >= PLACE_WINDOW or #r >= PLACE_MOVES) do table.remove(r, 1) end
+    if not r[1] then r.roams = nil end
+    local node
+    for i = #r, 1, -1 do
+        node = node or not FarApart(r[i].from, name) and r[i].from or not FarApart(r[i].to, name) and r[i].to or nil
+    end
+    r[#r + 1] = { t = now, from = r.node, to = node or name, left = left, named = name }
+    r.spot, r.node, r.movedAt = name, node or name, now
+    if IsRound(r) then r.roams = true end
+    return r
+end
+
+-- What riders last heard of you, with the time of it: your own words as they
+-- came back on Wuber's channel, or without one what it would tell them now.
+local function LastHeard(said)
+    local beacons = Ask("Mod", "Net.Beacons")
+    local LastSaid = type(beacons) == "table" and beacons.LastSaid
+    if type(LastSaid) == "function" then
+        local ok, echo = pcall(LastSaid)
+        if ok and type(echo) == "table" and echo.at then return echo, echo.at - GetTime() + time() end
+    end
+    return said, time()
+end
+
+function Wuber:HearPlace(said)
+    local record = Record()
+    local heard, at = LastHeard(said)
+    local r = record.places
+    if heard.state == "open" then r = NotePlace(r, heard.dest, at) end
+    if r and r.roams and at - r.movedAt >= PLACE_PAUSE then
+        for i = #r, 1, -1 do r[i] = nil end
+        r.roams, r.told = nil, nil
+    end
+    record.places = r
+end
+
+-- When the pause for your moves ends, nil without one. Riders end it at the
+-- first they hear of you after that: Wuber speaks up every 5 minutes.
+function Wuber:RoamingUntil()
+    local r = Record().places
+    return r and r.roams and r.movedAt + PLACE_PAUSE - time() + GetTime() or nil
+end
+
+-- The places where being open again would get you paused, the last one you
+-- were at first, and until when; nil without any.
+function Wuber:Returns()
+    local r, now = Record().places, time()
+    if not r or r.roams or #r + 1 < FEWEST_MOVES then return nil end
+    local function Pauses(name, at)
+        local copy = { dest = r.dest, named = r.named, spot = r.spot, node = r.node }
+        for i, move in ipairs(r) do copy[i] = move end
+        return NotePlace(copy, name, at).roams == true
+    end
+    local names, seen, till = {}, { [r.named] = true }, now
+    local function Look(name)
+        if seen[name] then return end
+        seen[name] = true
+        if not Pauses(name, now) then return end
+        names[#names + 1] = name
+        for _, move in ipairs(r) do -- it ends as one of the moves stops counting
+            local at = move.t + PLACE_WINDOW
+            if at > now and not Pauses(name, at) then
+                till = math.max(till, at)
+                break
+            end
+        end
+    end
+    -- A stay can begin at one place and end at another near it.
+    for i = #r, 1, -1 do
+        Look(r[i].named)
+        Look(r[i].left)
+    end
+    if #names > 0 then return names, till - now + GetTime() end
+end
+
+-- Whether there is news of the pause since this was last asked: "paused" once
+-- you are, "returns" once per place from which going back would do it.
+function Wuber:RoamingNews()
+    local r = Record().places
+    local news = r and (r.roams and "paused" or self:Returns() and r.movedAt) or nil
+    if not news or news == r.told then return nil end
+    r.told = news
+    return news == "paused" and "paused" or "returns"
 end
 
 --------------------------------------------------------------------------------
@@ -86,38 +338,23 @@ end
 
 local function Listen()
     local new = Ask("Drive.NetBeacon")
-    if type(new) ~= "table" then
-        said = nil
-        return
+    said = type(new) == "table" and new or nil
+    if said then
+        Wuber:HearPrice(said)
+        Wuber:HearPlace(said)
     end
-    if said and said.dest ~= new.dest then
-        myPrices = {}
-    elseif said and said.price ~= new.price then
-        myPrices[#myPrices + 1] = { price = said.price, till = GetTime() }
-    end
-    said = new
-end
-
--- The price riders' lists sort you at, and when that ends.
-local function MyOrder(price)
-    local now, order, till = GetTime(), price, nil
-    for i = #myPrices, 1, -1 do
-        local old = myPrices[i]
-        if now - old.till >= SETTLE then
-            table.remove(myPrices, i)
-        elseif old.price > order then
-            order, till = old.price, old.till + SETTLE
-        end
-    end
-    return order, till
 end
 
 -- Open, busy, paused, closed, or unlisted when you drive and Wuber still
--- tells riders nothing.
+-- tells riders nothing. Second, when a pause for your moves ends: your own
+-- Wuber doesn't know of it.
 local function MyState(settings)
     if settings.drive ~= true then return "closed" end
     if settings.paused then return "paused" end
-    return said and said.state or "unlisted"
+    if not said then return "unlisted" end
+    local roaming = said.state ~= "paused" and Wuber:RoamingUntil()
+    if roaming then return "paused", roaming end
+    return said.state
 end
 
 -- Where you summon to: as riders hear it, else as set in Wuber, else where
@@ -182,8 +419,10 @@ end
 
 local function MyRow(settings)
     local price = settings.price or 0
-    local order, settles = MyOrder(price)
     local heard = said or {}
+    local order, settles = price, nil
+    if not heard.wuberHour then order, settles = Wuber:OrderPrice(price) end
+    local state, roaming = MyState(settings)
     return {
         mine = true,
         standing = Standing({
@@ -199,8 +438,9 @@ local function MyRow(settings)
         price = price,
         order = order,
         settles = settles,
-        state = MyState(settings),
+        state = state,
         manual = settings.paused, -- by your own Pause, not by Wuber's
+        roaming = roaming, -- when the pause for your moves ends
         riders = said and (said.queue or 0) + (said.ahead or 0) or 0,
         seats = said and said.seats,
         hour = said and said.wuberHour == true,
@@ -247,6 +487,19 @@ local function CheckUndercut()
         Alert(("%s undercut you: %s (%s)"):format(low.name, addon.Money(price, true), effect), UNDERCUT_SOUND)
     end
     told = price
+end
+
+-- Tells you when going back to a place would get you paused, and when you are.
+local function CheckRoaming()
+    Wuber.returns, Wuber.returnsUntil = Wuber:Returns()
+    if not Wuber.mine or Wuber.mine.state == "closed" then return end
+    local news = Wuber:RoamingNews()
+    if news == "paused" then
+        Alert("Paused by Wuber for 15 min: too much roaming", AFK_SOUND)
+    elseif news then
+        Alert(("Don't go back to %s for %d min, or Wuber will pause you"):format(
+            table.concat(Wuber.returns, " or "), math.ceil((Wuber.returnsUntil - GetTime()) / 60)), AFK_SOUND)
+    end
 end
 
 -- Whether Wuber is there to be read.
@@ -307,6 +560,7 @@ function Wuber:Update()
     self.limit, self.sharing, self.ahead = limit, sharing, ahead
     self.waiting, self.elsewhere = waiting, elsewhere
     CheckUndercut()
+    CheckRoaming()
     addon:Fire("WUBER")
 end
 

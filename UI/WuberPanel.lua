@@ -1,7 +1,8 @@
 -- The Wuber panel, docked to the side of Wuber's window and shown with it:
 -- the drivers at your place in the order riders get them, with the riders
 -- each has and what they ask; whether you share riders with the cheapest,
--- how long your last ride is ago, and the time until you're AFK. The big
+-- when a price you lowered counts, which places not to go back to, how long
+-- your last ride is ago, and the time until you're AFK. The big
 -- button sets your price to the cheapest other driver's, up or down. A click
 -- on a driver opens a menu to take their price, or to whisper them to come up
 -- to yours. Drivers riders get before cheaper ones are marked; the row's
@@ -18,6 +19,10 @@ local WIDTH, HEIGHT = 300, 560
 local GAP = 12 -- past the phone Wuber draws around its window
 local BELOW = 27 -- the same under it, where the phone is thicker
 local ROW_HEIGHT = 20
+
+local NOTICE_TOP = 50
+local HEADS_TOP = 54
+local LIST_TOP = 70
 
 local TAG_HEIGHT = 24
 local TAG_GAP = 6
@@ -152,6 +157,10 @@ local function StateText()
     if mine.state == "closed" then return "You're closed", GRAY end
     if mine.state == "paused" then
         if mine.manual then return "You're paused: nobody can book you", RED end
+        if mine.roaming then
+            local left = mine.roaming - GetTime()
+            return "Paused by Wuber for roaming: " .. (left > 0 and Clock(left) .. " left" or "ends soon"), RED
+        end
         if Wuber:IsAFK() then return "Paused by Wuber: you're AFK", RED end
         return "Paused by Wuber: away, or crew or shards short", RED
     end
@@ -171,6 +180,32 @@ local function StateText()
         return "Cheaper drivers get riders first", RED
     end
     return "Open", WHITE
+end
+
+local function UpdateState()
+    local text, color = StateText()
+    panel.state:SetText(text)
+    panel.state:SetTextColor(unpack(color))
+end
+
+-- What is only there at times, between that and the list, which makes room.
+local function UpdateNotice()
+    local mine, lines = Wuber.mine, {}
+    if mine and mine.state ~= "closed" then
+        if Wuber.returns then
+            lines[1] = ("|cffff4d4dDon't go back to %s for %s, or Wuber pauses you|r"):format(
+                table.concat(Wuber.returns, " or "), Clock(Wuber.returnsUntil - GetTime()))
+        end
+        if mine.settles then
+            lines[#lines + 1] = "Your new price counts in " .. Clock(mine.settles - GetTime())
+        end
+    end
+    panel.notice:SetText(table.concat(lines, "\n"))
+    local height = #lines > 0 and math.ceil(panel.notice:GetStringHeight()) + 6 or 0
+    if panel.noticeHeight == height then return end
+    panel.noticeHeight = height
+    for _, head in ipairs(panel.heads) do head:SetPoint(head.point, head.x, -HEADS_TOP - height) end
+    panel.scrollBox:SetPoint("TOPLEFT", 4, -LIST_TOP - height)
 end
 
 local function UpdateTimer()
@@ -308,9 +343,8 @@ local function Refresh()
     if not panel:IsVisible() then return end
     Dock()
     panel.title:SetText(Wuber.place ~= "" and Wuber.place or "Drivers here")
-    local text, color = StateText()
-    panel.state:SetText(text)
-    panel.state:SetTextColor(unpack(color))
+    UpdateState()
+    UpdateNotice()
     panel.scrollBox:SetDataProvider(CreateDataProvider(Wuber.rows), ScrollBoxConstants.RetainScrollPosition)
 
     local others = #Wuber.rows - (Wuber.mine and 1 or 0)
@@ -351,16 +385,19 @@ local function Create()
     panel.state = UI.Text(panel)
     panel.state:SetPoint("TOPLEFT", 12, -34)
     panel.state:SetPoint("RIGHT", -12, 0)
+    panel.notice = UI.Text(panel)
+    panel.notice:SetWordWrap(true)
+    panel.notice:SetPoint("TOPLEFT", 12, -NOTICE_TOP)
+    panel.notice:SetPoint("TOPRIGHT", -12, -NOTICE_TOP)
 
     -- The heads sit over the list's columns, which end at its scroll bar.
+    panel.heads = {}
     local function Head(text, right)
         local head = UI.Text(panel, "GameFontNormalSmall", right and "RIGHT" or "LEFT")
         head:SetText(text)
-        if right then
-            head:SetPoint("TOPRIGHT", -26 - right, -54)
-        else
-            head:SetPoint("TOPLEFT", 8, -54)
-        end
+        head.point, head.x = right and "TOPRIGHT" or "TOPLEFT", right and -26 - right or 8
+        head:SetPoint(head.point, head.x, -HEADS_TOP)
+        panel.heads[#panel.heads + 1] = head
     end
     Head("Driver")
     Head("Riders", 104)
@@ -368,7 +405,7 @@ local function Create()
 
     panel.scrollBox = CreateFrame("Frame", nil, panel, "WowScrollBoxList")
     panel.scrollBar = CreateFrame("EventFrame", nil, panel, "MinimalScrollBar")
-    UI.PlaceScrollList(panel.scrollBox, panel.scrollBar, -70, TAGS_BOTTOM + 22)
+    UI.PlaceScrollList(panel.scrollBox, panel.scrollBar, -LIST_TOP, TAGS_BOTTOM + 22)
     local view = CreateScrollBoxListLinearView()
     view:SetElementExtent(ROW_HEIGHT)
     view:SetElementInitializer("Button", UpdateRow)
@@ -431,6 +468,10 @@ addon:Listen("WUBER", function()
     Refresh()
 end)
 addon:Listen("WUBER_TICK", function()
+    if panel and panel:IsVisible() then
+        UpdateState()
+        UpdateNotice()
+    end
     UpdateTimer()
     PlaceOpener()
 end)
