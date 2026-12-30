@@ -7,7 +7,12 @@
 -- on a driver opens a menu to take their price, or to whisper them to come up
 -- to yours. The row's tooltip has the rest of what their Wuber says. Under the
 -- list everyone in your group who isn't of your crew has a tag in their class
--- color. The X hides the panel; a button at the top of Wuber's selling page
+-- color, with the channel their request came from. Wuber's channels follow
+-- (WuberChannels.lua), green where you speak, gold where you're only in, red
+-- where you were turned away, with a white border during a try. The box beside
+-- them has how many of the game's 20 channels are taken; a click on it lists
+-- them all, to leave some and make room. Then come the rides an hour with extra
+-- channels on and off. The X hides the panel; a button at the top of Wuber's selling page
 -- then brings it back, as /rsah wuber does.
 
 local _, addon = ...
@@ -26,7 +31,14 @@ local LIST_TOP = 70
 local TAG_HEIGHT = 24
 local TAG_GAP = 6
 local TAG_ROWS = 4 -- enough for a full party, however long the names are
-local TAGS_BOTTOM = 172
+local TAGS_BOTTOM = 236
+
+local CHIP_WIDTH, CHIP_HEIGHT = 38, 18
+local CHIP_GAP = 2
+local CHIPS_IN_ROW = 6
+local CHIPS_TOP = 174 -- of the upper row, from the panel's bottom
+
+local CHAT_WIDTH, CHAT_ROW = 250, 20
 
 local GOLD = { 1, 0.82, 0 }
 local WHITE = { 1, 1, 1 }
@@ -229,16 +241,21 @@ local function UpdateMatch()
     button:SetEnabled(differs and true or false)
 end
 
+local function Box(height, kind)
+    local box = CreateFrame(kind or "Frame", nil, panel, "BackdropTemplate")
+    box:SetHeight(height)
+    box:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Buttons\\WHITE8X8",
+        edgeSize = 1,
+    })
+    return box
+end
+
 local function Tag(i)
     local tag = panel.tags[i]
     if not tag then
-        tag = CreateFrame("Frame", nil, panel, "BackdropTemplate")
-        tag:SetHeight(TAG_HEIGHT)
-        tag:SetBackdrop({
-            bgFile = "Interface\\Buttons\\WHITE8X8",
-            edgeFile = "Interface\\Buttons\\WHITE8X8",
-            edgeSize = 1,
-        })
+        tag = Box(TAG_HEIGHT)
         tag.name = UI.Text(tag, "GameFontHighlight")
         tag.name:SetPoint("LEFT", 8, 0)
         panel.tags[i] = tag
@@ -256,7 +273,8 @@ local function UpdateGroup()
         local color = RAID_CLASS_COLORS[customer.class]
         local r, g, b = 1, 1, 1
         if color then r, g, b = color.r, color.g, color.b end
-        tag.name:SetText(customer.paid and customer.name .. "  |cff40e640paid|r" or customer.name)
+        tag.name:SetText(customer.name .. (customer.paid and "  |cff40e640paid|r" or "")
+            .. (customer.from and ("  |cff%s[%s]|r"):format(customer.extra and "66ccff" or "ffc0c0", customer.from) or ""))
         tag.name:SetTextColor(r, g, b)
         tag:SetBackdropColor(r, g, b, 0.15)
         tag:SetBackdropBorderColor(r, g, b, 0.8)
@@ -286,6 +304,214 @@ local function UpdateGroup()
         panel.group:SetPoint("BOTTOMLEFT", 12, top)
         panel.scrollBox:SetPoint("BOTTOMRIGHT", -26, top + 22)
     end
+end
+
+local CHANNEL_STATES = {
+    speaking = { "Advertising", GREEN },
+    ["in"] = { "Joined", GOLD },
+    full = { "Full", RED },
+    out = { "Not joined", GRAY },
+}
+
+local function OnChipEnter(chip)
+    local data = chip.data
+    local state = CHANNEL_STATES[data.state]
+    GameTooltip:SetOwner(chip, "ANCHOR_RIGHT")
+    GameTooltip:SetText(data.word .. " channel")
+    GameTooltip:AddLine(data.trying and "Joining" or state[1], unpack(data.trying and WHITE or state[2]))
+    if data.players > 0 then Line("Active players", tostring(data.players)) end
+    if data.asks > 0 then Line("Riders looking", tostring(data.asks)) end
+    if data.requests > 0 then Line("Requests received", tostring(data.requests)) end
+    if data.rides > 0 then Line("Rides done", tostring(data.rides)) end
+    if data.tried and not data.trying and data.state ~= "speaking" and data.state ~= "in" then
+        local ago = GetTime() - data.tried
+        Line("Last try", (ago < 60 and math.floor(ago) .. " s" or addon.Age(ago)) .. " ago")
+        if data.tries > 0 then Line("Tries", tostring(data.tries)) end
+    end
+    if data.stuck then GameTooltip:AddLine("No retries this session", 0.7, 0.7, 0.7) end
+    GameTooltip:Show()
+end
+
+local function Chip(i)
+    local chip = panel.chips[i]
+    if not chip then
+        chip = Box(CHIP_HEIGHT)
+        chip:SetWidth(CHIP_WIDTH)
+        local column, row = (i - 1) % CHIPS_IN_ROW, math.floor((i - 1) / CHIPS_IN_ROW)
+        chip:SetPoint("BOTTOMLEFT", 12 + column * (CHIP_WIDTH + CHIP_GAP), CHIPS_TOP - row * (CHIP_HEIGHT + CHIP_GAP))
+        chip.name = UI.Text(chip, nil, "CENTER")
+        chip.name:SetPoint("LEFT", 1, 0)
+        chip.name:SetPoint("RIGHT", -1, 0)
+        chip:EnableMouse(true)
+        chip:SetScript("OnEnter", OnChipEnter)
+        chip:SetScript("OnLeave", GameTooltip_Hide)
+        panel.chips[i] = chip
+    end
+    return chip
+end
+
+local UpdateChat
+
+local function ChatRow(i)
+    local popup = panel.chat
+    local row = popup.rows[i]
+    if not row then
+        row = CreateFrame("Frame", nil, popup)
+        row:SetHeight(CHAT_ROW)
+        row:SetPoint("TOPLEFT", 10, -30 - (i - 1) * CHAT_ROW)
+        row:SetPoint("RIGHT", -10, 0)
+        row.index = UI.Text(row, nil, "RIGHT")
+        row.index:SetPoint("LEFT")
+        row.index:SetWidth(18)
+        row.index:SetTextColor(unpack(GRAY))
+        row.button = UI.Button(row, "", 58, 18)
+        row.button:SetPoint("RIGHT")
+        row.button:SetScript("OnClick", function()
+            if row.data.away then Wuber:RejoinChannel(row.data) else Wuber:LeaveChannel(row.data) end
+            UpdateChat()
+        end)
+        row.button:SetMotionScriptsWhileDisabled(true)
+        row.button:SetScript("OnEnter", function(self)
+            local can, why = Wuber:CanLeaveChannels()
+            if row.data.away or row.data.busy or can and not row.data.off then return end
+            UI.Tooltip(self, can and "Channel inactive" or why == "combat" and "Unavailable in combat"
+                or "Unavailable in instances")
+        end)
+        row.button:SetScript("OnLeave", GameTooltip_Hide)
+        row.state = UI.Text(row, nil, "RIGHT")
+        row.state:SetPoint("RIGHT", -2, 0)
+        row.name = UI.Text(row)
+        row.name:SetPoint("LEFT", row.index, "RIGHT", 8, 0)
+        row.name:SetPoint("RIGHT", row.button, "LEFT", -4, 0)
+        popup.rows[i] = row
+    end
+    return row
+end
+
+-- The game's channels first, with a button to leave or, once left, to join them
+-- again; then Wuber's, which it joins and leaves itself. Only a number that can
+-- be typed is shown, and a channel that is switched off is gray.
+function UpdateChat()
+    local popup = panel.chat
+    if not popup:IsShown() then return end
+    local rows, wubers, stops = {}, {}, 0
+    for _, channel in ipairs(Wuber:ChatChannels()) do
+        if channel.kind == "stop" then
+            stops = stops + 1
+        elseif channel.kind == "wuber" then
+            wubers[#wubers + 1] = channel
+        else
+            rows[#rows + 1] = channel
+        end
+    end
+    for _, channel in ipairs(wubers) do rows[#rows + 1] = channel end
+    if stops > 0 then rows[#rows + 1] = { kind = "stop", count = stops } end
+
+    local canLeave = Wuber:CanLeaveChannels()
+    for i, data in ipairs(rows) do
+        local row = ChatRow(i)
+        row.data = data
+        row.index:SetText(data.kind ~= "wuber" and not data.off and data.index or "")
+        row.name:SetText(data.kind == "stop" and "Wuber Stops" or data.kind == "wuber"
+            and "Wuber " .. (data.word or "") or data.label)
+        row.name:SetTextColor(unpack((data.away or data.off) and GRAY or WHITE))
+        row.state:SetText(data.count and tostring(data.count) or data.full and "Full" or "")
+        row.state:SetTextColor(unpack(data.full and RED or WHITE))
+        row.button:SetShown(data.kind == "chat" and not data.full)
+        row.button:SetText(data.away and (data.busy and "Joining" or "Join") or data.busy and "Leaving" or "Leave")
+        row.button:SetEnabled(not data.busy and (data.away or canLeave and not data.stuck) or false)
+        row:Show()
+    end
+    for i = #rows + 1, #popup.rows do popup.rows[i]:Hide() end
+    popup:SetHeight(40 + #rows * CHAT_ROW)
+end
+
+local function CreateChat()
+    local popup = CreateFrame("Frame", "RichSnobsAHChannels", panel, "BackdropTemplate")
+    popup:Hide()
+    popup:SetWidth(CHAT_WIDTH)
+    popup:SetFrameStrata("DIALOG")
+    popup:SetClampedToScreen(true)
+    popup:EnableMouse(true)
+    popup:SetPoint("BOTTOMRIGHT", panel.places, "TOPRIGHT", 0, 6)
+    popup:SetBackdrop({
+        bgFile = "Interface\\Buttons\\WHITE8X8",
+        edgeFile = "Interface\\Tooltips\\UI-Tooltip-Border",
+        edgeSize = 14,
+        insets = { left = 3, right = 3, top = 3, bottom = 3 },
+    })
+    popup:SetBackdropColor(0.05, 0.05, 0.09, 1)
+    popup:SetBackdropBorderColor(0.4, 0.4, 0.5)
+    popup.title = UI.Text(popup, "GameFontNormal")
+    popup.title:SetPoint("TOPLEFT", 12, -10)
+    popup.title:SetText("Chat channels")
+    local close = CreateFrame("Button", nil, popup, "UIPanelCloseButton")
+    close:SetPoint("TOPRIGHT", -2, -2)
+    popup.rows = {}
+    popup:SetScript("OnShow", UpdateChat)
+    return popup
+end
+
+-- "4.2", or "?" for less than ten minutes.
+local function PerHour(with)
+    local rides, seconds = Wuber:Rides(with)
+    if seconds < 600 then return "?" end
+    local rate = rides * 3600 / seconds
+    return (rate < 9.95 and "%.1f" or "%.0f"):format(rate)
+end
+
+local function OnExtraEnter(box)
+    GameTooltip:SetOwner(box, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Rides")
+    for _, with in ipairs({ true, false }) do
+        local rides, seconds = Wuber:Rides(with)
+        Line(with and "Extra channels on" or "Extra channels off", seconds < 60 and "?" or seconds < 3600
+            and ("%d in %d min"):format(rides, math.floor(seconds / 60)) or ("%d in %.1f h"):format(rides, seconds / 3600))
+    end
+    local extra, known = Wuber:RidesFromExtra()
+    if known > 0 then
+        Line("From extra channels", known < 5 and "?" or ("%d%%"):format(math.floor(extra / known * 100 + 0.5)))
+    end
+    GameTooltip:Show()
+end
+
+-- Nothing of it shows while Wuber's channels can't be reached: right after an
+-- update that brought WuberChannels.lua, until the game restarts, and with a
+-- Wuber that has changed too much.
+local function UpdateChannels()
+    local channels = Wuber.Channels and Wuber:Channels()
+    for i, data in ipairs(channels or {}) do
+        local chip = Chip(i)
+        local color = CHANNEL_STATES[data.state][2]
+        local r, g, b = unpack(color)
+        chip.data = data
+        chip.name:SetText(data.word)
+        chip.name:SetTextColor(r, g, b)
+        chip:SetBackdropColor(r, g, b, data.state == "out" and 0.05 or 0.15)
+        if data.trying then
+            chip:SetBackdropBorderColor(1, 1, 1, 1)
+        else
+            chip:SetBackdropBorderColor(r, g, b, data.state == "out" and 0.3 or 0.8)
+        end
+        if GameTooltip:IsOwned(chip) then OnChipEnter(chip) end
+    end
+    for i, chip in ipairs(panel.chips) do chip:SetShown(channels ~= nil and channels[i] ~= nil) end
+
+    local extra = addon.db.wuber.extra
+    panel.extra:SetShown(channels ~= nil)
+    panel.extra.label:SetShown(channels ~= nil)
+    panel.perHour:SetShown(channels ~= nil)
+    panel.places:SetShown(channels ~= nil)
+    if not channels then
+        panel.chat:Hide()
+        return
+    end
+    local count, limit = Wuber:ChannelCount()
+    panel.places.text:SetText(("%d/%d"):format(count, limit))
+    UpdateChat()
+    panel.extra:SetChecked(extra)
+    panel.perHour:SetText(("Rides/h: %s%s on|r, %s%s off|r"):format(extra and "|cffffffff" or "|cff808080", PerHour(true),
+        extra and "|cff808080" or "|cffffffff", PerHour(false)))
 end
 
 -- Right of Wuber's window, or left of it when only that side has room.
@@ -348,6 +574,7 @@ local function Refresh()
     panel.afkAlert:SetChecked(addon.db.wuber.afkAlert)
     UpdateMatch()
     UpdateGroup()
+    UpdateChannels()
     UpdateTimer()
 end
 
@@ -407,11 +634,29 @@ local function Create()
     panel.tags = {}
 
     panel.limit = UI.Text(panel)
-    panel.limit:SetPoint("BOTTOMLEFT", 12, 150)
+    panel.limit:SetPoint("BOTTOMLEFT", 12, 214)
     panel.limit:SetPoint("RIGHT", -12, 0)
     panel.riders = UI.Text(panel)
-    panel.riders:SetPoint("BOTTOMLEFT", 12, 134)
+    panel.riders:SetPoint("BOTTOMLEFT", 12, 198)
     panel.riders:SetPoint("RIGHT", -12, 0)
+    panel.chips = {}
+    panel.places = Box(2 * CHIP_HEIGHT + CHIP_GAP, "Button")
+    panel.places:SetPoint("BOTTOMLEFT", 12 + CHIPS_IN_ROW * (CHIP_WIDTH + CHIP_GAP), CHIPS_TOP - CHIP_HEIGHT - CHIP_GAP)
+    panel.places:SetPoint("RIGHT", -12, 0)
+    panel.places:SetBackdropColor(0.15, 0.15, 0.2, 1)
+    panel.places:SetBackdropBorderColor(0.6, 0.6, 0.7)
+    panel.places.text = UI.Text(panel.places, nil, "CENTER")
+    panel.places.text:SetPoint("CENTER")
+    panel.chat = CreateChat()
+    panel.places:SetScript("OnClick", function() panel.chat:SetShown(not panel.chat:IsShown()) end)
+    panel.places:SetScript("OnEnter", function(self)
+        self:SetBackdropBorderColor(1, 1, 1)
+        UI.Tooltip(self, "Chat channels")
+    end)
+    panel.places:SetScript("OnLeave", function(self)
+        self:SetBackdropBorderColor(0.6, 0.6, 0.7)
+        GameTooltip_Hide()
+    end)
 
     panel.afk = CreateFrame("StatusBar", nil, panel)
     panel.afk:SetStatusBarTexture("Interface\\TargetingFrame\\UI-StatusBar")
@@ -429,6 +674,15 @@ local function Create()
     panel.alert:SetPoint("BOTTOMLEFT", 10, 78)
     panel.afkAlert = UI.Check(panel, "Alert 1 min before AFK", function(on) addon.db.wuber.afkAlert = on end)
     panel.afkAlert:SetPoint("BOTTOMLEFT", 10, 54)
+    panel.extra = UI.Check(panel, "Extra channels", function(on)
+        Wuber:SetExtra(on)
+        UpdateChannels()
+    end)
+    panel.extra:SetPoint("BOTTOMLEFT", 10, 127)
+    panel.extra:SetScript("OnEnter", OnExtraEnter)
+    panel.extra:SetScript("OnLeave", GameTooltip_Hide)
+    panel.perHour = UI.Text(panel, nil, "RIGHT")
+    panel.perHour:SetPoint("BOTTOMRIGHT", -12, 134)
 
     panel.match = UI.Button(panel, "", 120, 36)
     panel.match:SetPoint("BOTTOMLEFT", 10, 12)
@@ -461,6 +715,7 @@ addon:Listen("WUBER_TICK", function()
     if panel and panel:IsVisible() then
         UpdateState()
         UpdateNotice()
+        UpdateChannels()
     end
     UpdateTimer()
     PlaceOpener()

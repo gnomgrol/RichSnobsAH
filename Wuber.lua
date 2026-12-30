@@ -6,12 +6,13 @@
 -- when a price you lowered counts, and when moving between places would get
 -- you paused. The panel for it docks to Wuber's own window (UI\WuberPanel.lua).
 --
--- Nothing of Wuber's is changed. It is read through its one global table
--- (drivers, places and your own listing) and its saved settings (WuberDB),
--- and the price is set with its /wuber price command. The rules copied here
--- are those of Wuber 3.0.1: what riders remember of you from its
--- Net/Beacons.lua, ShareLimit from its Net/DriverList.lua, ListedAFK from its
--- Drive/Service.lua. A Wuber update can change them.
+-- Nothing of Wuber's is changed here, only in WuberChannels.lua. It is read
+-- through its one global table (drivers, places and your own listing) and its
+-- saved settings (WuberDB), and the price is set with its /wuber price
+-- command. The rules copied here are those of Wuber 3.0.2: what riders
+-- remember of you from its Net/Beacons.lua, ShareLimit from its
+-- Net/DriverList.lua, ListedAFK from its Drive/Service.lua. A Wuber update can
+-- change them.
 
 local _, addon = ...
 
@@ -96,6 +97,9 @@ local function Ask(path, ...)
     if type(at) ~= "function" then return nil end
     return Results(pcall(at, ...))
 end
+
+-- For WuberChannels.lua.
+Wuber.Plain, Wuber.Me, Wuber.Ask = Plain, Me, Ask
 
 --------------------------------------------------------------------------------
 -- What riders remember of you
@@ -626,16 +630,22 @@ end
 -- Your group and your rides
 --------------------------------------------------------------------------------
 
--- Everyone in your group who isn't of your Wuber crew: { name, class, paid }.
+-- Everyone in your group who isn't of your Wuber crew: { name, class, paid,
+-- from, extra }, from being the word of the channel their request came from, as
+-- far as known, and extra whether you're there only for the extra channels.
 function Wuber:Customers()
     local out = {}
     for _, member in ipairs(Ask("Drive.Roster") or {}) do
         if not Ask("Drive.IsCrewKey", member.key) then
             local rider = Ask("Drive.Find", member.name)
+            local from, extra = nil, nil
+            if self.From then from, extra = self:From(member.key) end
             out[#out + 1] = {
                 name = member.name,
                 class = member.class,
                 paid = type(rider) == "table" and rider.state == "paid",
+                from = from,
+                extra = extra,
             }
         end
     end

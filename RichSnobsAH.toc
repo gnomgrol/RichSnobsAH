@@ -27,6 +27,7 @@ Professions.lua
 Vendor.lua
 Sales.lua
 Wuber.lua
+WuberChannels.lua
 UI\Widgets.lua
 UI\ListPane.lua
 UI\QueuePane.lua

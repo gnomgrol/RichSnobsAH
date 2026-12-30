@@ -1,0 +1,854 @@
+-- Wuber's hidden chat channels, on which drivers and riders find each other.
+-- A channel takes only so many players. Wuber speaks on the first of its list
+-- that lets you in and stays in the one after it. With extra channels turned
+-- on, further ones that let you in are joined here, those Wuber would leave are
+-- kept, and all of them hear what your Wuber says, as far as the game's 20
+-- channels go. A channel before Wuber's is given to it, which then moves there
+-- by itself.
+--
+-- A channel that turned you away stays in the game's list, switched off, and
+-- takes one of the 20 places until you log out. Nothing gets it out: joining it
+-- where it stands and leaving it by its name or its number, every 45 seconds or
+-- with 75 seconds of quiet, were tried six times each on 30 December 2026, and
+-- none worked once. So a full channel gets one try a login, and those that
+-- turned you away lately come last, as every try can cost a place. For the same
+-- reason those that let you in are kept until you log out, also while you're
+-- closed, unless extra channels are turned off.
+--
+-- Wuber leaves any channel of its list that it didn't join, and never holds
+-- more than two. So some of its functions are replaced for as long as you're
+-- logged in, none of its files: they deny Wuber the channels held here, keep
+-- it from giving up places, and stop its own tries at the full ones, for each
+-- of which it leaves the channel after yours. Which channel a rider was last
+-- heard on tells where their request came from. Written for Wuber 3.0.2, its
+-- Net/Channels.lua, Net/ChannelSlots.lua and Net/Base.lua.
+
+local _, addon = ...
+local Wuber = addon.Wuber
+local Ask, Plain = Wuber.Ask, Wuber.Plain
+
+local TRY_EVERY = 5    -- seconds between two tries to join a channel
+local TRY_AFTER = 300  -- the same for one channel
+local ANSWER = 4       -- seconds the game has to answer a join
+local LEAVE_AGAIN = 120 -- seconds until a channel the game didn't let go is left again
+local REFUSED = 10800  -- seconds a channel that turned you away is tried after the others
+local NO_USE = 1800    -- seconds a channel is left alone that is locked or lets nothing through
+local SETTLE = 10      -- seconds after login until the game's list of channels is right
+local QUIET = 30       -- seconds without a try after a loading screen
+local START = 60       -- seconds after opening that Wuber gets for joining its own
+local STOPS_LEAST = 1  -- meeting places, channels with random numbers, that Wuber always keeps
+local SPARE = 2        -- places of the game's 20 beyond those Wuber uses
+local SEND_EVERY = 3   -- seconds between two messages, as Wuber's own share the game's limit
+local THROTTLED = 60   -- seconds without one once the game refused one
+local STALE = 600      -- seconds until what your Wuber said is too old to repeat
+local ECHO = 30        -- seconds your own message has to come back in
+local RELOAD = 110     -- the longest a /reload takes
+local BREAK = 110      -- seconds closed after which opening counts as anew
+local ORIGIN = 1800    -- seconds a rider heard on a channel is taken to come from there
+local ASKED = 6        -- seconds a click in the list of chat channels has to work
+local HEARD = 600      -- seconds a player or a question heard on a channel counts there
+local SPOKEN = 300     -- seconds since your last message came back that count as speaking there
+local LIVELY = 25      -- seconds since someone was heard that prove you're in
+local SHOWN = 12       -- channels the panel lists
+
+local STOP = "wuberstop" -- all meeting places count as one channel
+
+-- Why Wuber leaves a channel whose place is worth keeping.
+local KEEP_PLACE = {
+    ["an-earlier-name-works-again"] = true,
+    ["to-join-it-anew"] = true,
+    ["passed-over-before"] = true,
+}
+
+-- Why it leaves its own once you close.
+local CLOSING = {
+    ["wuber-is-not-in-use"] = true,
+    ["not-in-the-plan-now"] = true,
+    ["another-name-comes-first-now"] = true,
+}
+
+local net            -- Wuber's modules: channels, slots, base; nil until they're changed
+local raw = {}       -- its own functions, under the ones that replace them
+local held = {}      -- [a channel's name in lower case] = the name: those you're in and keep
+local leaving = {}   -- [the same] = { name, at }: those to leave or that turned you away, and when a leave was last asked
+local try            -- the join the game hasn't answered: key, name, at
+local lastTry = 0
+local channels = {}  -- [the same] = what is known of it, see Info
+local word           -- what your Wuber last said on its channel: text, closed, at
+local due = {}       -- [the same] = true: those that haven't heard it
+local nextWord = 0
+local requests = {}  -- [rider] = { id, at, key, extra }: their last request, and the channel it came from
+local throttles = 0  -- how often the game had throttled Wuber at the last look
+local loadedAt, openAt, closedAt = GetTime(), nil, nil
+
+-- tries, tried (when it was last joined), last (the last try of any kind), full, wait (no try before that), players ([name] =
+-- when last heard), asks (the same of riders who asked), asked (the last one), unheard
+-- (since when your messages don't come back), spoke, copied (when last from
+-- here, on a channel of Wuber's), echoed.
+local function Info(key)
+    channels[key] = channels[key] or { tries = 0, asks = {}, players = {} }
+    return channels[key]
+end
+
+local function Extra() return addon.db.wuber.extra end
+
+--------------------------------------------------------------------------------
+-- What Wuber gets to see
+--------------------------------------------------------------------------------
+
+local asking = false -- Wuber's functions get its own answers
+local plan = {}      -- names of the channels Wuber wants, worked out once a frame
+local forStops       -- Wuber looks after its meeting places now
+local only           -- the places in the list Wuber may look at now, and those before `before`
+
+local function InPlan(key)
+    local live, now = _G.Wuber.CHANNEL, GetTime()
+    if plan.at ~= now or plan.live ~= live then
+        plan = { at = now, live = live, names = {} }
+        if net.slots.role() == "driver" then
+            for _, entry in ipairs((net.slots.plan())) do plan.names[entry.name:lower()] = entry.name end
+        end
+    end
+    return plan.names[key] ~= nil
+end
+
+local function InUse(key)
+    if key == _G.Wuber.CHANNEL:lower() or InPlan(key) then return true end
+    for _, name in ipairs(net.channels.holds()) do
+        if name == key then return true end
+    end
+    return false
+end
+
+-- Calls fn while Wuber's functions see every channel, and gives what it returned.
+local function Unhidden(fn, ...)
+    local before = asking
+    asking = true
+    local ok, result = pcall(fn, ...)
+    asking = before
+    return ok, result
+end
+
+-- Whether Wuber speaks on this channel, wants it or tests it now.
+local function IsWubers(key)
+    local ok, wubers = Unhidden(InUse, key)
+    return not ok or wubers
+end
+
+-- Whether this channel is one Wuber must not know of.
+local function IsOurs(name)
+    if asking or type(name) ~= "string" then return false end
+    local key = name:lower()
+    return (held[key] or leaving[key] or try and try.key == key) and not IsWubers(key) or false
+end
+
+-- Whether Wuber stays in this one beside the one it speaks on.
+local function IsNext(key)
+    local ok, name = Unhidden(net.channels.nextAfter, _G.Wuber.CHANNEL)
+    return ok and name ~= nil and name:lower() == key
+end
+
+-- [a channel's name in lower case] = whether you're in it: a full one stays in
+-- the game's list, switched off, until you log out. Second, how many there are.
+local function Read(...)
+    local list, count = {}, 0
+    for i = 1, select("#", ...), 3 do
+        local _, name, off = select(i, ...)
+        name = Plain(name)
+        if type(name) == "string" then
+            list[name:lower()] = Plain(off) ~= true
+            count = count + 1
+        end
+    end
+    return list, count
+end
+
+local function List() return Read(GetChannelList()) end
+
+local function Stops(list)
+    local stops = 0
+    for key in pairs(list) do
+        if key:find("^" .. STOP) then stops = stops + 1 end
+    end
+    return stops
+end
+
+-- How many of them are only there for a moment, as far as places are free.
+local function Passing(list)
+    local count = try and list[try.key] ~= nil and 1 or 0
+    for key, entry in pairs(leaving) do
+        if list[key] and GetTime() - (entry.at or GetTime()) < SETTLE then count = count + 1 end
+    end
+    return math.min(count, SPARE)
+end
+
+-- Wuber's look at an earlier channel, which moves it there: at the first one
+-- held here that others are heard on, as Wuber leaves and joins a silent one
+-- anew. Else at those it passes over for another reason than being full.
+local function LookDown(first)
+    local here = net.channels.indexOf(_G.Wuber.CHANNEL)
+    if not here then return raw.lookDown(first) end
+    local list = List()
+    local better, others
+    for i = 1, here - 1 do
+        local name = raw.Name(i)
+        local key = name:lower()
+        local heard = held[key] and list[key] and Info(key).heard
+        if heard and GetTime() - heard <= LIVELY then
+            better = better or i
+        elseif not held[key] and net.channels.skipped(name) and not net.channels.refuses(name) then
+            others = others or {}
+            others[i] = true
+        end
+    end
+    if better then
+        Unhidden(net.channels.heard, raw.Name(better))
+        others = { [better] = true }
+    end
+    if not others then return false end
+    others.before = here
+    only = others
+    local ok, started = pcall(function() return better and raw.lookDown(true) or raw.lookDown(first) end)
+    only = nil
+    return ok and started
+end
+
+local function Replace(module, name, fn)
+    raw[name] = module[name]
+    module[name] = fn
+end
+
+local function Install()
+    if net or not addon.db or type(_G.Wuber) ~= "table" or type(_G.Wuber.modules) ~= "table" then return end
+    local found = {}
+    for key, name in pairs({ channels = "Net.Channels", slots = "Net.ChannelSlots", base = "Net.Base",
+        spread = "Net.ChannelSpread" }) do
+        found[key] = _G.Wuber.modules[name] and Ask("Mod", name)
+        if not found[key] then return end
+    end
+    for key, names in pairs({
+        channels = { "isName", "isCopy", "Name", "lookDown", "heard", "holds", "tester", "off", "resting", "indexOf",
+            "nextAfter", "limit", "skipped", "refuses", "doubting" },
+        slots = { "role", "plan" },
+        spread = { "tick" },
+        base = { "leaveOurs", "joinAsked", "joinAnswered", "waitingJoin", "turnedAway",
+            "holdGameNumbers" },
+    }) do
+        for _, name in ipairs(names) do
+            if type(found[key][name]) ~= "function" then return end
+        end
+    end
+    net = found
+
+    Replace(net.channels, "isName", function(name) return not IsOurs(name) and raw.isName(name) end)
+    -- Wuber gives up meeting places when the game's limit comes near. It has to
+    -- until it is in the channel it speaks on, which gets no place otherwise.
+    -- With none of them left that one may have a spare place as well. The last
+    -- one stays however full the list is: at two more than there are channels
+    -- Wuber neither gives one up nor joins another.
+    Replace(net.channels, "limit", function()
+        local list, count = List()
+        local stops, there = Stops(list), list[_G.Wuber.CHANNEL:lower()]
+        if forStops and Extra() and there and stops <= STOPS_LEAST then
+            return stops < STOPS_LEAST and raw.limit() + 2 * SPARE or count + 2
+        end
+        return raw.limit() + math.min(SPARE, Passing(list) + (Extra() and (there or stops == 0) and SPARE or 0))
+    end)
+    Replace(net.spread, "tick", function()
+        forStops = true
+        local ok, problem = pcall(raw.tick)
+        forStops = false
+        if not ok then error(problem, 0) end
+    end)
+    -- Your own words coming back from another channel say nothing about Wuber's.
+    Replace(net.channels, "isCopy", function(name, kind)
+        local key = type(name) == "string" and name:lower()
+        local copied = key and channels[key] and channels[key].copied
+        if copied and GetTime() - copied <= ECHO and key ~= _G.Wuber.CHANNEL:lower() and not net.channels.doubting() then
+            return true
+        end
+        return IsOurs(name) or raw.isCopy(name, kind)
+    end)
+    -- A name without a side is one Wuber never uses.
+    Replace(net.channels, "Name", function(i, side)
+        if only and i < only.before and not only[i] then side = "X" end
+        return raw.Name(i, side)
+    end)
+    Replace(net.channels, "lookDown", function(first)
+        local ok, started = pcall(LookDown, first)
+        if ok then return started end
+        return raw.lookDown(first)
+    end)
+    Replace(net.base, "leaveOurs", function(name, why)
+        local key = type(name) == "string" and name:lower()
+        if key and CLOSING[why] and held[key] and Extra() and not net.channels.tester() then return true end
+        if key and KEEP_PLACE[why] and (held[key] or IsNext(key)) and not net.base.turnedAway(key) then return true end
+        if key and held[key] then
+            held[key] = nil
+            Info(key).wait = GetTime() + TRY_AFTER
+        end
+        return raw.leaveOurs(name, why)
+    end)
+
+    local AddFilter = ChatFrame_AddMessageEventFilter or ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter
+    if AddFilter then
+        for _, event in ipairs({ "CHAT_MSG_CHANNEL_NOTICE", "CHAT_MSG_CHANNEL_NOTICE_USER" }) do
+            AddFilter(event, function(_, _, _, _, _, _, _, _, _, _, base) return IsOurs(Plain(base)) end)
+        end
+    end
+
+    -- What Wuber says on its channel goes to the others as it is.
+    hooksecurefunc(C_ChatInfo, "SendAddonMessage", function(prefix, text, kind, target)
+        if prefix ~= _G.Wuber.PREFIX or kind ~= "CHANNEL" or type(text) ~= "string" then return end
+        local what = text:match("^([DX])~")
+        if not what or tonumber(target) ~= GetChannelName(_G.Wuber.CHANNEL) or word and word.text == text then return end
+        word = { text = text, closed = what == "X", at = GetTime() }
+        for key in pairs(held) do due[key] = not word.closed or Info(key).spoke ~= nil or nil end
+    end)
+
+    -- Through a /reload the game keeps you in them.
+    local kept = addon.db.wuber.held
+    if kept and kept.guid == UnitGUID("player") and time() - kept.at < RELOAD then
+        for _, name in ipairs(kept) do held[name:lower()] = name end
+    end
+    addon.db.wuber.held = nil
+end
+
+--------------------------------------------------------------------------------
+-- Joining and leaving
+--------------------------------------------------------------------------------
+
+-- The game refuses to let go of a channel in combat and in instances.
+local function CanLeave()
+    return not InCombatLockdown() and not (net.base.leaveShut and net.base.leaveShut())
+end
+
+local function Drop(key)
+    leaving[key] = { name = held[key] }
+    held[key], due[key] = nil, nil
+end
+
+local function Tried(key)
+    local data = Info(key)
+    data.tries, data.last = data.tries + 1, GetTime()
+end
+
+local function Join(key, name)
+    try, lastTry = { key = key, name = name, at = GetTime() }, GetTime()
+    Tried(key)
+    net.base.joinAsked(name)
+    JoinTemporaryChannel(name)
+    C_Timer.After(1, function() Ask("HideChannel", name) end)
+end
+
+local function LeaveDropped(list, count)
+    -- After a loading screen the list fills up again bit by bit.
+    if count == 0 or GetTime() - loadedAt < SETTLE then return end
+    -- Wuber mustn't see those that turned it away: after six of them it speaks
+    -- on none at all, while the next one would let it in.
+    for key, on in pairs(list) do
+        if not on and not leaving[key] and not (try and try.key == key) and raw.isName(key)
+            and not net.base.waitingJoin(key) and not IsWubers(key) then
+            leaving[key] = { name = key }
+        end
+    end
+    for key, entry in pairs(leaving) do
+        if list[key] == nil or IsWubers(key) then
+            leaving[key] = nil
+        elseif list[key] and CanLeave() and GetTime() - (entry.at or -LEAVE_AGAIN) >= LEAVE_AGAIN then
+            entry.at = GetTime()
+            LeaveChannelByName(entry.name)
+        end
+    end
+end
+
+local function Refused(key)
+    local data = Info(key)
+    data.full, data.tried, data.last = true, GetTime(), GetTime()
+    addon.db.wuber.refused[key] = time()
+end
+
+-- When it last turned you away on any of your logins, by the clock; 0 for never.
+local function RefusedAt(key)
+    local state = Ask("Mod", "Net.Channels").state
+    state = type(state) == "function" and state()
+    local wubers = type(state) == "table" and type(state.refused) == "table" and tonumber(state.refused[key]) or 0
+    return math.max(addon.db.wuber.refused[key] or 0, wubers)
+end
+
+local function RefusedLately(key) return time() - RefusedAt(key) < REFUSED end
+
+-- kind: "in", "full" or "locked".
+local function Answer(kind)
+    local key, name = try.key, try.name
+    local data = Info(key)
+    try = nil
+    net.base.joinAnswered(name, kind ~= "in")
+    if kind == "in" then
+        held[key], due[key], leaving[key] = name, true, nil
+        data.full, data.unheard, data.spoke, data.echoed = nil, nil, nil, nil
+        return
+    end
+    Refused(key)
+    if kind == "locked" then data.wait = GetTime() + NO_USE end
+    leaving[key] = leaving[key] or { name = name }
+end
+
+addon:On("CHAT_MSG_CHANNEL_NOTICE", function(kind, _, _, text, _, _, _, index, base)
+    if not net then return end
+    local name = Plain(base)
+    if not name or name == "" then name = (Plain(text) or ""):gsub("^%d+%.%s*", "") end
+    local key = name:lower()
+    if not raw.isName(key) then return end
+    kind = Plain(kind)
+    local ours = try and try.key == key
+    if kind == "YOU_JOINED" or kind == "YOU_CHANGED" then
+        if Plain(index) == 0 then return end
+        addon.db.wuber.refused[key] = nil
+        if ours then Answer("in") else Info(key).full = nil end
+    elseif kind == "NOT_ALLOWED_IN_CHANNEL" or kind == "BANNED" then
+        if ours then
+            Answer("full")
+        else
+            Tried(key)
+            Refused(key)
+        end
+    elseif kind == "WRONG_PASSWORD" and ours then
+        Answer("locked")
+    end
+end)
+
+local function CanTry(now)
+    return now - loadedAt >= QUIET and CanLeave() and openAt and not net.channels.off() and not net.channels.resting()
+        and Ask("OnNetwork") and not Ask("InBattleground") and #net.channels.holds() == 0
+        and not net.base.holdGameNumbers()
+end
+
+-- The channel to try now: those that didn't turn you away lately come first,
+-- then those before Wuber's, which it has tried, then the rest.
+local function ToTry(list, now)
+    local here = net.channels.indexOf(_G.Wuber.CHANNEL)
+    if not here or now - openAt < START then return end
+    local best, bestRank
+    for i = 1, Extra() and math.max(here, SHOWN) or here do
+        local name = net.channels.Name(i)
+        local key = name:lower()
+        local data = Info(key)
+        if i ~= here and list[key] == nil and not IsWubers(key) and now >= (data.wait or 0)
+            and now - (data.tried or -TRY_AFTER) >= TRY_AFTER
+            and (net.channels.refuses(name) or not net.channels.skipped(name)) then
+            local rank = (i < here and 200 or (data.full or RefusedLately(key)) and 300 or 100) + i
+            if not best or rank < bestRank then best, bestRank = name, rank end
+        end
+    end
+    return best
+end
+
+-- A try may have any place but that of the last meeting place: Wuber gives up
+-- the others when it gets full. None takes the place of a channel you're in, as
+-- it may be full by the time you want it back.
+local function Try(list, count, now)
+    local name = ToTry(list, now)
+    local room = raw.limit() + SPARE - count - math.max(0, STOPS_LEAST - Stops(list))
+    if name and room >= 1 then Join(name:lower(), name) end
+end
+
+-- What is held against what the game says, and against what is wanted now.
+local function CheckHeld(list, now)
+    if now - loadedAt < SETTLE then return end
+    local here = net.channels.indexOf(_G.Wuber.CHANNEL)
+    for key, name in pairs(held) do
+        local data = Info(key)
+        if not list[key] then
+            held[key], due[key] = nil, nil
+        elseif data.unheard and now - data.unheard > ECHO and not IsWubers(key) then
+            data.wait = now + NO_USE
+            Drop(key)
+        elseif not Extra() and (not openAt or here and net.channels.indexOf(name) >= here) then
+            if IsWubers(key) then
+                -- It asked to leave this one and thinks it did.
+                held[key] = nil
+                if net.channels.forgetLeave then net.channels.forgetLeave(name) end
+            else
+                Drop(key)
+            end
+        end
+    end
+    -- So that Wuber's own stay when it moves on.
+    if openAt and Extra() then
+        IsWubers("")
+        for key, name in pairs(plan.names) do
+            if list[key] then held[key] = held[key] or name end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Speaking and listening
+--------------------------------------------------------------------------------
+
+local function LastOf(...) return (select(select("#", ...), ...)) end
+
+-- Tells one more channel what your Wuber last said: first where a rider asked.
+local function Speak(now)
+    local count = _G.Wuber.net and _G.Wuber.net.chanThrottled or 0
+    if count ~= throttles then throttles, nextWord = count, now + THROTTLED end
+    if not word or now < nextWord or now - word.at > STALE then return end
+    if C_ChatInfo.InChatMessagingLockdown and Plain(C_ChatInfo.InChatMessagingLockdown()) then return end
+    local best, bestAt
+    for key in pairs(due) do
+        local name = held[key]
+        local wubers = name and IsWubers(key)
+        if not name or key == _G.Wuber.CHANNEL:lower() or wubers and not Extra() then
+            due[key] = nil
+        -- What comes back on a channel Wuber tests has to be Wuber's own.
+        elseif not wubers or not net.channels.doubting() and #net.channels.holds() == 0 then
+            local data = Info(key)
+            local rank = (data.asked and now - data.asked < ECHO and 0 or 1000) + (net.channels.indexOf(name) or 0)
+            if not best or rank < bestAt then best, bestAt = key, rank end
+        end
+    end
+    local index = best and GetChannelName(held[best])
+    if not index or index == 0 then return end
+    nextWord = now + SEND_EVERY
+    local result = LastOf(C_ChatInfo.SendAddonMessage(_G.Wuber.PREFIX, word.text, "CHANNEL", index))
+    if result == 3 or result == 8 or result == 11 then -- too many, or none taken now
+        nextWord = now + (result == 11 and SEND_EVERY or THROTTLED)
+        return
+    end
+    due[best] = nil
+    local data = Info(best)
+    data.unheard = data.unheard or now
+    data.spoke = not word.closed and now or nil
+    data.copied = IsWubers(best) and now or nil
+end
+
+-- The channel a rider was heard on, and whether you're there only for the extra
+-- channels. Of several one of Wuber's own counts, as they'd have come anyway.
+local function Origin(rider, now)
+    local best, bestOwn, bestAt
+    for key, data in pairs(channels) do
+        local at = data.players[rider]
+        if at and now - at <= ORIGIN then
+            local own = key == STOP or IsWubers(key)
+            if not best or own and not bestOwn or own == bestOwn and at > bestAt then
+                best, bestOwn, bestAt = key, own, at
+            end
+        end
+    end
+    return best, best ~= nil and not bestOwn
+end
+
+local function From(key)
+    local from = addon.db.wuber.from
+    from[key] = from[key] or { requests = 0, rides = 0 }
+    return from[key]
+end
+
+addon:On("CHAT_MSG_ADDON", function(prefix, text, kind, sender, _, _, index, name)
+    if not net or Plain(prefix) ~= _G.Wuber.PREFIX then return end
+    kind, text, sender, name = Plain(kind), Plain(text), Plain(sender), Plain(name)
+    if not text or not sender then return end
+    local who, now = Ask("Key", sender), GetTime()
+    if not who then return end
+    if kind == "WHISPER" then
+        -- A request, sent once more when it stays without an answer.
+        local id = text:match("^R~[^~]*~([^~]+)")
+        if not id or requests[who] and requests[who].id == id then return end
+        local key, extra = Origin(who, now)
+        requests[who] = { id = id, at = now, key = key, extra = extra }
+        if key then From(key).requests = From(key).requests + 1 end
+        return
+    end
+    if kind ~= "CHANNEL" then return end
+    if not name or name == "" then name = select(2, GetChannelName(Plain(index) or 0)) end
+    local key = name and name:lower() or ""
+    if key:find("^" .. STOP) then key = STOP elseif not raw.isName(key) then return end
+    local data = Info(key)
+    if who == Wuber.Me() then
+        data.unheard, data.echoed = nil, now
+        return
+    end
+    data.players[who], data.heard = now, now
+    if text:find("^Q~") then
+        local drivers = _G.Wuber.drivers
+        if not (type(drivers) == "table" and drivers[who]) then data.asks[who] = now end
+        data.asked = now
+        if held[key] and word and not word.closed then due[key] = true end
+    end
+end)
+
+-- The channel this rider's last request came from, as a word; nil when unknown.
+function Wuber:From(rider)
+    local request = requests[rider]
+    if not request or not request.key then return nil end
+    return self.ChannelWord(request.key), request.extra
+end
+
+--------------------------------------------------------------------------------
+-- Riders with and without extra channels
+--------------------------------------------------------------------------------
+
+local rides -- how many were in Wuber's log at the last look
+
+local function Tally()
+    local drive = type(WuberDB) == "table" and WuberDB.drive
+    local log = type(drive) == "table" and type(drive.log) == "table" and drive.log.rides
+    local count = type(log) == "table" and #log or 0
+    local tally = addon.db.wuber.tally[Extra() and "with" or "without"]
+    for i = rides and rides + 1 or count + 1, count do
+        tally.riders = tally.riders + 1
+        -- When, copper, the rider and more.
+        local rider = tostring(log[i]):match("^%d+,%d+,([^,]+)")
+        local request = rider and requests[Ask("Key", rider) or ""]
+        if request and request.key then
+            From(request.key).rides = From(request.key).rides + 1
+            local origin = addon.db.wuber.origin
+            origin.own = origin.own + (request.extra and 0 or 1)
+            origin.extra = origin.extra + (request.extra and 1 or 0)
+        end
+    end
+    rides = count
+    local state = Wuber.mine and Wuber.mine.state
+    if state == "open" or state == "busy" then tally.seconds = tally.seconds + 1 end
+end
+
+--------------------------------------------------------------------------------
+-- For the panel
+--------------------------------------------------------------------------------
+
+-- "Ride" of WuberRideA, "Ride2" of WuberRideA2.
+function Wuber.ChannelWord(name)
+    local word, round = name:match("^[Ww]uber(%a-)[AaHhXx](%d*)$")
+    if name:lower():find("^" .. STOP) or not word or word == "" then return nil end
+    return word:sub(1, 1):upper() .. word:sub(2) .. round
+end
+
+-- The channels around the one you speak on: { name, word, state, stuck, trying,
+-- tries, tried, players, asks, requests, rides }, state being "speaking", "in",
+-- "full" or "out". A stuck one can't be tried again before you log in anew. Nil
+-- when Wuber's channels can't be changed.
+function Wuber:Channels()
+    if not net then return nil end
+    local here, now = net.channels.indexOf(_G.Wuber.CHANNEL) or 1, GetTime()
+    local list, out = List(), {}
+    local first = math.max(1, here + 2 - SHOWN)
+    for i = first, first + SHOWN - 1 do
+        local name = net.channels.Name(i)
+        local key = name:lower()
+        local data = Info(key)
+        local players, asks = 0, 0
+        for player, at in pairs(data.players) do
+            if now - at > ORIGIN then data.players[player] = nil elseif now - at <= HEARD then players = players + 1 end
+        end
+        for player, at in pairs(data.asks) do
+            if now - at > HEARD then data.asks[player] = nil else asks = asks + 1 end
+        end
+        local state = "out"
+        if list[key] then
+            local speaks = i == here or data.echoed and now - data.echoed < SPOKEN
+            state = not closedAt and speaks and "speaking" or "in"
+        elseif list[key] == false or data.full or net.channels.refuses(name) then
+            state = "full"
+        end
+        local from, refusedAt = addon.db.wuber.from[key], RefusedAt(key)
+        out[#out + 1] = {
+            name = name,
+            word = Wuber.ChannelWord(name) or name,
+            state = state,
+            stuck = list[key] == false,
+            trying = try ~= nil and try.key == key,
+            tries = data.tries,
+            tried = data.last or refusedAt > 0 and now - (time() - refusedAt) or nil,
+            players = players,
+            asks = asks,
+            requests = from and from.requests or 0,
+            rides = from and from.rides or 0,
+        }
+    end
+    return out
+end
+
+-- How many of the game's channels you're in, and how many it allows.
+function Wuber:ChannelCount()
+    return (select(2, List())), (net and raw.limit() or 18) + 2
+end
+
+-- "Trade" of "Trade - City", and a community's own name.
+local function Label(name)
+    if name:lower():find("^community:") then
+        local Resolve = ChatFrame_ResolveChannelName or ChatFrameUtil and ChatFrameUtil.ResolveChannelName
+        local ok, club = pcall(Resolve or tostring, name)
+        return ok and type(club) == "string" and club ~= name and club or "Community"
+    end
+    return (name:gsub("%s+%-%s.*$", ""))
+end
+
+-- [the first word of a channel of the game's own, in lower case] = true. The
+-- game names only those there are where you stand, hence the English ones.
+local games = { general = true, trade = true, tradelocal = true, services = true, localdefense = true,
+    worlddefense = true, lookingforgroup = true, guildrecruitment = true }
+
+local function IsGames(name)
+    for _, own in ipairs(EnumerateServerChannels and { EnumerateServerChannels() } or {}) do
+        games[own:lower():match("^%S+") or ""] = true
+    end
+    return games[name:lower():match("^%S+") or ""] == true
+end
+
+-- All in the game's list as { index, name, label, kind, word, off, full }, kind
+-- being "wuber", "stop", "community" or "chat". off: it is switched off, its
+-- number is no good then. Trade is so outside of cities; one that isn't the
+-- game's own has turned you away (full) and can't be left.
+local function ReadChat(...)
+    local out = {}
+    for i = 1, select("#", ...), 3 do
+        local index, name, off = select(i, ...)
+        index, name = Plain(index), Plain(name)
+        if type(name) == "string" and type(index) == "number" then
+            local key, off = name:lower(), Plain(off) == true
+            out[#out + 1] = {
+                index = index,
+                name = name,
+                label = Label(name),
+                kind = key:find("^" .. STOP) and "stop" or key:find("^wuber") and "wuber"
+                    or key:find("^community:") and "community" or "chat",
+                word = Wuber.ChannelWord(name),
+                off = off,
+                full = off and not IsGames(name),
+            }
+        end
+    end
+    return out
+end
+
+local function FindChat(label)
+    for _, channel in ipairs(ReadChat(GetChannelList())) do
+        if channel.label == label and channel.kind == "chat" then return channel end
+    end
+end
+
+local asked = {} -- [label] = { join, at, byName }: what a click asked of the game and it hasn't done
+local stuck = {} -- [label] = true: switched off, and the game didn't let go of it
+
+-- The same, and those you left here with away = true. busy: a click on it isn't
+-- through yet; stuck: it can't be left while it is switched off.
+function Wuber:ChatChannels()
+    local out, there = ReadChat(GetChannelList()), {}
+    for _, channel in ipairs(out) do
+        channel.busy, channel.stuck = asked[channel.label] ~= nil, stuck[channel.label]
+        there[channel.label] = true
+    end
+    for label in pairs(addon.db.wuber.left) do
+        if not there[label] then
+            out[#out + 1] = { label = label, kind = "chat", away = true, busy = asked[label] ~= nil }
+        end
+    end
+    return out
+end
+
+-- Whether the game lets you leave a channel now; if not, "combat" or "instance".
+function Wuber:CanLeaveChannels()
+    if InCombatLockdown() then return false, "combat" end
+    if net and not CanLeave() then return false, "instance" end
+    return true
+end
+
+-- By its number, as /leave does, and if that changes nothing by its name.
+function Wuber:LeaveChannel(channel)
+    local now = FindChat(channel.label)
+    if not now or asked[now.label] or not self:CanLeaveChannels() then return end
+    asked[now.label] = { at = GetTime() }
+    LeaveChannelByName(tostring(now.index))
+end
+
+function Wuber:RejoinChannel(channel)
+    if asked[channel.label] then return end
+    asked[channel.label] = { at = GetTime(), join = true }
+    JoinPermanentChannel(channel.label, nil, DEFAULT_CHAT_FRAME:GetID())
+    local Show = ChatFrame_AddChannel or DEFAULT_CHAT_FRAME.AddChannel
+    if Show then pcall(Show, DEFAULT_CHAT_FRAME, channel.label) end
+end
+
+-- What came of the clicks.
+local function CheckAsked(now)
+    local left = addon.db.wuber.left
+    for label, ask in pairs(asked) do
+        local channel = FindChat(label)
+        if ask.join and channel then
+            asked[label], left[label] = nil, nil
+        elseif not ask.join and not channel then
+            asked[label], left[label] = nil, true
+        elseif now - ask.at >= ASKED then
+            asked[label] = nil
+            if channel and channel.off then stuck[label] = true end
+            UIErrorsFrame:AddMessage((ask.join and "Can't join %s" or "Can't leave %s"):format(label), 1, 0.3, 0.3)
+        elseif channel and not ask.byName and now - ask.at >= ASKED / 2 and CanLeave() then
+            ask.byName = true
+            LeaveChannelByName(channel.name)
+        end
+    end
+    -- The game may let go of it later, or switch it on again.
+    for label in pairs(stuck) do
+        local channel = FindChat(label)
+        if not channel then left[label] = true end
+        if not channel or not channel.off then stuck[label] = nil end
+    end
+    for label in pairs(left) do
+        if not asked[label] and FindChat(label) then left[label] = nil end
+    end
+end
+
+function Wuber:SetExtra(on) addon.db.wuber.extra = on end
+
+-- The riders who paid and the seconds you were open, with extra channels turned
+-- on or off.
+function Wuber:Rides(with)
+    local tally = addon.db.wuber.tally[with and "with" or "without"]
+    return tally.riders, tally.seconds
+end
+
+-- The rides that came through extra channels, and all whose channel is known.
+function Wuber:RidesFromExtra()
+    local origin = addon.db.wuber.origin
+    return origin.extra, origin.extra + origin.own
+end
+
+--------------------------------------------------------------------------------
+-- Every second
+--------------------------------------------------------------------------------
+
+local function Tick()
+    local now = GetTime()
+    if net.channels.tester() then
+        openAt, closedAt = openAt or now, nil
+    else
+        closedAt = closedAt or now
+        if now - closedAt >= BREAK then openAt = nil end
+    end
+    Tally()
+    local list, count = List()
+    CheckHeld(list, now)
+    if count > 0 and now - loadedAt >= SETTLE then CheckAsked(now) end
+    local canTry = not closedAt and now - lastTry >= TRY_EVERY and CanTry(now) and true or false
+    LeaveDropped(list, count)
+    Speak(now)
+    if try then
+        if now - try.at >= ANSWER then Answer(list[try.key] and "in" or "full") end
+    elseif canTry then
+        Try(list, count, now)
+    end
+end
+
+addon:Listen("DB_READY", Install)
+addon:On("PLAYER_ENTERING_WORLD", function() loadedAt = GetTime() end)
+addon:Listen("LOGIN", function()
+    Install()
+    if net then C_Timer.NewTicker(1, Tick) end
+end)
+addon:On("PLAYER_LOGOUT", function()
+    if not next(held) then return end
+    local kept = { guid = UnitGUID("player"), at = time() }
+    for _, name in pairs(held) do kept[#kept + 1] = name end
+    addon.db.wuber.held = kept
+end)

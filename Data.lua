@@ -75,10 +75,19 @@ local function Defaults()
                            -- many, the materials they gave ([itemID] = n), what you paid at the
                            -- auction house for paidFor of them, and the last ten as
                            -- { t, itemID, materials } (Disenchant.lua)
-        wuber = { hidden = false, alert = true, afkAlert = true, asked = {} },
+        wuber = { hidden = false, alert = true, afkAlert = true, asked = {}, extra = true,
+            tally = { with = { seconds = 0, riders = 0 }, without = { seconds = 0, riders = 0 } },
+            from = {}, origin = { own = 0, extra = 0 }, left = {}, refused = {} },
                            -- the panel at Wuber's window: hidden by its X, and whether its alerts
                            -- play, for being undercut and before AFK; asked[driver] = when you
-                           -- last whispered them to go up; also, once found out:
+                           -- last whispered them to go up; extra: whether you're kept in more of
+                           -- Wuber's channels than its two, and tally: the seconds you were open
+                           -- and the riders who paid, with that and without; from[channel] = how
+                           -- many requests and rides came from there, origin = how many rides from
+                           -- Wuber's own channels and from extra ones; left[name] = true: chat
+                           -- channels you left in the popup; refused[channel] = when it last
+                           -- turned you away (WuberChannels.lua);
+                           -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
         -- lastFullScan = time() of the last whole-house snapshot, for its cooldown
