@@ -9,9 +9,9 @@
 -- Nothing of Wuber's is changed. It is read through its one global table
 -- (drivers, places and your own listing) and its saved settings (WuberDB),
 -- and the price is set with its /wuber price command. The rules copied here
--- are those of Wuber 2.9.30, the same in 2.9.33: what riders remember of you
--- from its Net/Beacons.lua, ShareLimit from its Net/DriverList.lua. A Wuber
--- update can change them.
+-- are those of Wuber 3.0.1: what riders remember of you from its
+-- Net/Beacons.lua, ShareLimit from its Net/DriverList.lua, ListedAFK from its
+-- Drive/Service.lua. A Wuber update can change them.
 
 local _, addon = ...
 
@@ -22,7 +22,7 @@ local Wuber = {
     lowest = nil,   -- the cheapest other driver's row, which Match goes to; never a paused one
     limit = nil,    -- the highest price that still shares riders with the cheapest
     sharing = 0,    -- how many free drivers share them, you included
-    ahead = nil,    -- a driver riders get before you at any price: a VIG, one in WUBER HOUR, a founder
+    ahead = nil,    -- a driver in WUBER HOUR, whom riders get before you at any price
     waiting = 0,    -- riders ahead or in line with the others here
     elsewhere = 0,  -- how many drivers Wuber knows at other places
     returns = nil,  -- names of places where being open again gets you shown as paused
@@ -382,14 +382,6 @@ local function Track(driver)
     return known
 end
 
--- Whom a booking asks before it looks at prices, lowest first: drivers in
--- WUBER HOUR, then VIGs who are free and within the rider's own limit (10g
--- unless changed), then everybody else, who are 4. VIGs are characters the
--- maker of Wuber picks.
-local function Standing(driver)
-    return Ask("VigStanding", driver) or driver.wuberHour and 2 or 4
-end
-
 local function Row(driver, known)
     local order = math.max(driver.price, driver.orderPrice or 0)
     return {
@@ -404,10 +396,7 @@ local function Row(driver, known)
         state = driver.state,
         riders = (driver.queue or 0) + (driver.ahead or 0),
         seats = driver.seats,
-        hour = driver.wuberHour,
-        standing = Standing(driver),
-        vig = Ask("IsVig", driver.key) == true,
-        founder = driver.creator == true,
+        hour = driver.wuberHour == true,
         summon = driver.avgSummon,
         summons = driver.rank,
         note = driver.note,
@@ -425,15 +414,6 @@ local function MyRow(settings)
     local state, roaming = MyState(settings)
     return {
         mine = true,
-        standing = Standing({
-            key = Me(),
-            price = price,
-            state = heard.state,
-            queue = heard.queue,
-            ahead = heard.ahead,
-            seats = heard.seats,
-            wuberHour = heard.wuberHour,
-        }),
         name = "You",
         price = price,
         order = order,
@@ -443,7 +423,7 @@ local function MyRow(settings)
         roaming = roaming, -- when the pause for your moves ends
         riders = said and (said.queue or 0) + (said.ahead or 0) or 0,
         seats = said and said.seats,
-        hour = said and said.wuberHour == true,
+        hour = heard.wuberHour == true,
     }
 end
 
@@ -456,13 +436,14 @@ local function ShareLimit(low)
     return math.max(low, math.min(from + 10000, math.floor(from * 1.5)))
 end
 
+-- The order riders get drivers in. Those in WUBER HOUR go before the price is
+-- looked at.
 local function Before(a, b)
     local stateA, stateB = STATE_ORDER[a.state] or 3, STATE_ORDER[b.state] or 3
     if stateA ~= stateB then return stateA < stateB end
-    if a.standing ~= b.standing then return a.standing < b.standing end
+    if a.hour ~= b.hour then return a.hour end
     if a.order ~= b.order then return a.order < b.order end
     if a.price ~= b.price then return a.price < b.price end
-    if a.founder ~= b.founder then return a.founder == true end
     return a.name < b.name
 end
 
@@ -478,10 +459,9 @@ local function CheckUndercut()
     local price = math.min(low and low.price or mine.price, mine.price)
     if told and price < told and addon.db.wuber.alert then
         local effect = "goes ahead of you"
-        local equals = low.standing >= mine.standing and not low.founder
-        if equals and mine.price <= ShareLimit(price) then
+        if mine.price <= ShareLimit(price) then
             effect = "you still share riders"
-        elseif equals and low.order > low.price then
+        elseif low.order > low.price then
             effect = "goes ahead of you in 10 min"
         end
         Alert(("%s undercut you: %s (%s)"):format(low.name, addon.Money(price, true), effect), UNDERCUT_SOUND)
@@ -538,21 +518,17 @@ function Wuber:Update()
     if mine then rows[#rows + 1] = mine end
     table.sort(rows, Before)
 
-    -- Prices are only compared among drivers of one standing.
-    local standing, low = mine and mine.standing or 4, nil
+    -- Prices are only compared among drivers in WUBER HOUR, or among the others.
+    local hour, low = mine ~= nil and mine.hour, nil
     for _, row in ipairs(rows) do
-        if row.state == "open" and row.standing == standing then low = math.min(low or row.order, row.order) end
+        if row.state == "open" and row.hour == hour then low = math.min(low or row.order, row.order) end
     end
     local limit, sharing, ahead = low and ShareLimit(low), 0, nil
     for _, row in ipairs(rows) do
         if row.state == "open" then
-            local even = row.standing == standing and row.riders == 0 and row.seats ~= 0 and row.order <= limit
-            -- A founder shares like the others, but not as the cheapest: then
-            -- riders get them first.
-            local leads = even and row.founder == true and row.order == low
-            row.shares = even and not leads
+            row.shares = row.hour == hour and row.riders == 0 and row.seats ~= 0 and row.order <= limit
             if row.shares then sharing = sharing + 1 end
-            if not ahead and (leads or row.standing < standing) then ahead = row end
+            if row.hour and not hour then ahead = ahead or row end
         end
     end
 
@@ -719,6 +695,7 @@ end
 local lastInput, lastMouse = GetTime(), GetTime()
 local cursorX, cursorY
 local wasAFK, warned = false, false
+local wasListed = false -- whether you were AFK and still listed
 
 local function Input() lastInput = GetTime() end
 
@@ -761,6 +738,30 @@ function Wuber:UntilAFK()
     return math.max(0, self:AFKAfter() - Idle())
 end
 
+-- Whether Wuber leaves you listed while you're AFK: with its pause for that
+-- turned off, or while someone of your crew with Wuber is in the group and not
+-- AFK, who is marked as your own account or a Warlock who can summon.
+local function ListedAFK()
+    local options = Ask("Drive.opts")
+    if type(options) == "table" and options.autoPause == false then return true end
+    local drive = _G.Wuber.Drive
+    if type(drive) ~= "table" or type(drive.units) ~= "table" or type(drive.peers) ~= "table" then return false end
+    for key, unit in pairs(drive.units) do
+        if key ~= Me() and drive.peers[key] and Ask("Drive.TrustKey", key) and Ask("Drive.Online", unit) ~= false
+            and (Ask("Drive.BookOwn", key)
+                or Ask("Drive.UnitClassKey", key) == "WARLOCK" and not Ask("Drive.CantSummon", key))
+            and Plain(UnitIsAFK(unit)) == false then
+            return true
+        end
+    end
+    return false
+end
+
+-- Whether Wuber has you paused for being AFK.
+function Wuber:PausedAFK()
+    return self:IsAFK() and Ask("Drive.AutoPauseReason") == "away"
+end
+
 local function CheckAFK()
     local db, now, afk = addon.db.wuber, GetTime(), Wuber:IsAFK()
     local x, y = GetCursorPosition()
@@ -779,15 +780,18 @@ local function CheckAFK()
     end
     wasAFK = afk
 
+    local settings = Settings()
+    local alerts = db.afkAlert and settings and settings.drive and not settings.paused
+    local paused = Wuber:PausedAFK()
+    if alerts and paused and wasListed then Alert("Paused by Wuber: you're AFK", AFK_SOUND) end
+    wasListed = afk and ListedAFK()
+
     local left = Wuber:UntilAFK()
     if left > AFK_WARNING then
         warned = false
-    elseif not warned and not afk then
+    elseif alerts and not warned and not afk and not ListedAFK() then
         warned = true
-        local settings = Settings()
-        if db.afkAlert and settings and settings.drive and not settings.paused then
-            Alert(("AFK in %d s: Wuber will pause you. Press a key."):format(math.floor(left)), AFK_SOUND)
-        end
+        Alert(("AFK in %d s: Wuber will pause you. Press a key."):format(math.floor(left)), AFK_SOUND)
     end
 end
 

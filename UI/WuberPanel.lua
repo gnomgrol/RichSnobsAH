@@ -5,11 +5,10 @@
 -- your last ride is ago, and the time until you're AFK. The big
 -- button sets your price to the cheapest other driver's, up or down. A click
 -- on a driver opens a menu to take their price, or to whisper them to come up
--- to yours. Drivers riders get before cheaper ones are marked; the row's
--- tooltip has the rest of what their Wuber says. Under the list everyone in
--- your group who isn't of your crew has a tag in their class color. The X
--- hides the panel; a button at the top of Wuber's selling page then brings it
--- back, as /rsah wuber does.
+-- to yours. The row's tooltip has the rest of what their Wuber says. Under the
+-- list everyone in your group who isn't of your crew has a tag in their class
+-- color. The X hides the panel; a button at the top of Wuber's selling page
+-- then brings it back, as /rsah wuber does.
 
 local _, addon = ...
 local UI = addon.UI
@@ -60,8 +59,6 @@ local function OnRowEnter(row)
         Line("Before", ("%s, until %s ago"):format(addon.Money(data.was, true), addon.Age(GetTime() - data.changed)))
     end
     if data.hour then Line("WUBER HOUR", "listed first") end
-    if data.vig then Line("VIG", "riders get them first while they're free") end
-    if data.founder then Line("Founder", "riders get them first as the cheapest") end
     if data.state == "open" or data.state == "busy" then
         Line("Riders ahead or in line", data.told and "unknown" or tostring(data.riders))
         if data.seats then Line("Free seats", tostring(data.seats)) end
@@ -128,26 +125,19 @@ local function InitRow(row)
     row:SetScript("OnLeave", GameTooltip_Hide)
 end
 
--- Your row is gold, and so is the mark of VIGs and founders; a price that
--- shares riders is green. Riders shows how
+-- Your row is gold, and a price that shares riders is green. Riders shows how
 -- many an open driver has (? when known from other players only), else that
 -- they take none.
 local function UpdateRow(row, data)
     InitRow(row)
     row.data = data
     local open = data.state == "open"
-    local mark = data.vig and "VIG" or data.founder and "Founder"
-    row.name:SetText(mark and ("|cffffd100%s|r %s"):format(mark, data.name) or data.name)
+    row.name:SetText(data.name)
     row.name:SetTextColor(unpack(data.mine and GOLD or open and WHITE or GRAY))
     row.riders:SetText(open and (data.told and "?" or data.riders > 0 and data.riders or "-") or data.state or "...")
     row.riders:SetTextColor(unpack(open and WHITE or GRAY))
     row.price:SetText(addon.Money(data.price, true))
     row.price:SetTextColor(unpack(data.shares and GREEN or open and WHITE or GRAY))
-end
-
--- Why riders get this driver before you.
-local function AheadText(row)
-    return row.hour and "WUBER HOUR" or row.vig and "A VIG" or "A founder"
 end
 
 -- What riders see of you, and its color.
@@ -161,7 +151,7 @@ local function StateText()
             local left = mine.roaming - GetTime()
             return "Paused by Wuber for roaming: " .. (left > 0 and Clock(left) .. " left" or "ends soon"), RED
         end
-        if Wuber:IsAFK() then return "Paused by Wuber: you're AFK", RED end
+        if Wuber:PausedAFK() then return "Paused by Wuber: you're AFK", RED end
         return "Paused by Wuber: away, or crew or shards short", RED
     end
     if mine.state == "busy" then return "You're busy: nobody new can book you", RED end
@@ -170,7 +160,7 @@ local function StateText()
         local others = Wuber.sharing - 1
         if Wuber.ahead then
             local rest = others > 0 and (" and %d %s"):format(others, others == 1 and "other" or "others") or ""
-            return ("%s goes first, then you%s"):format(AheadText(Wuber.ahead), rest), WHITE
+            return "WUBER HOUR goes first, then you" .. rest, WHITE
         end
         if others == 0 then return "Riders get you first", GREEN end
         return ("You share riders evenly with %d %s"):format(others, others == 1 and "other" or "others"), GREEN
