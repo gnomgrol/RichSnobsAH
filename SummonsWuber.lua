@@ -19,6 +19,7 @@
 --     S  number, how far the ride is
 --     C  the rider calls it off: number
 --     V  "nosummon", number: no summon arrived
+--     L  number: they landed, see Landed below
 --   both ways:
 --     W  a rider wants to a place where no driver is: place, price, side,
 --        minutes it lasts; price 0 calls it off
@@ -57,6 +58,8 @@ local GAP = 5                -- seconds between two offers on the same channel
 local CHANNEL_GAP = 2        -- seconds between two messages on any channel
 local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send
 local THROTTLED = 10         -- seconds without a message once the game refused one
+local SUMMON_TIME = 20       -- seconds a summon of yours takes, as riders are told; Wuber drops less
+local MOST_SERVED = 99999    -- a higher count is no count to Wuber
 local ASKED_AGAIN = 10       -- seconds in which a rider gets the same offer only once
 local NEW_RIDERS = 6         -- riders you answer in ANSWERS_IN seconds who ask a whole channel
 local ANSWERS_IN = 60
@@ -209,11 +212,69 @@ local function Home()
     end
 end
 
+-- Your summons, counted as Wuber does: one when the rider's own Wuber says that
+-- they landed by it, each rider once a day. Before the first, the rides that paid.
+local function Served()
+    local all, guid = addon.db.summons.served, UnitGUID("player")
+    if not all[guid] then all[guid] = { count = next(all) and 0 or addon.db.summons.rides, seen = {} } end
+    return all[guid]
+end
+
+function net:Served() return Served().count end
+function net:SetServed(count) Served().count = math.max(0, math.min(MOST_SERVED, math.floor(count))) end
+
+local function Landed(key, id)
+    local ride, served = Summons:Ride(key), Served()
+    if not ride or not ride.id or ride.id ~= id or not ride.tried or ride.walked then return end
+    local today = tonumber(date("%Y%m%d", GetServerTime()))
+    for rider, day in pairs(served.seen) do
+        if day ~= today then served.seen[rider] = nil end
+    end
+    if served.seen[key] then return end
+    served.seen[key] = today
+    net:SetServed(served.count + 1)
+end
+
 -- The fields: 1 place, 2 to 4 where on the map, 5 price, 6 what, 7 state,
 -- 8 how many clickers, 9 free seats, 10 side, 11 version, 13 riders in line,
--- 14 whether you hear others, 15 realm, 16 whether you may be passed on, 22 your
--- summons, 27 your own channel, 29 and 32 the kind of server, alone and with its
+-- 14 whether you hear others, 15 realm, 16 whether you may be passed on, 21 how
+-- long a summon takes, 22 your summons, 27 your own channel, 29 and 32 the kind of server, alone and with its
 -- number. Second: what makes it another offer.
+-- Words riders' Wuber shows no name with. They see your character's name then.
+local BLOCKED = {}
+for word in ("gold g0ld wts wtb www http https com net org cheap cheapest sell selling seller buy buying discount "
+    .. "boost boosting usd eur dot paypal powerlevel powerleveling"):gmatch("%S+") do BLOCKED[word] = true end
+local NAME_LETTERS, NAME_BYTES = 24, 32 -- what they show of it
+
+local function BlockedIn(text)
+    local low, alone = text:lower(), 0
+    local piece = low:match("www") or low:match("http") or low:match("%d%d%d%d+")
+    if piece then return piece end
+    for word in low:gmatch("[^%s'%-]+") do
+        if BLOCKED[word] or #word > 3 and BLOCKED[word:match("^(.*)s$") or ""] then return word end
+        if #word == 1 then alone = alone + 1 end
+    end
+    -- "g o l d"
+    if alone > 1 or BLOCKED[(low:gsub("[%s'%-]", ""))] then return text end
+end
+
+-- The name riders see instead of your character's, "" for none.
+function net:Name() return addon.db.summons.name or "" end
+
+-- Returns what is blocked in it, and keeps the old one then.
+function net:SetName(text)
+    local out, count = "", 0
+    text = strtrim((text:gsub("[^%w '%-\128-\255]", ""):gsub("%s+", " ")))
+    for letter in text:gmatch("[%z\1-\127\194-\244][\128-\191]*") do
+        if count == NAME_LETTERS or #out + #letter > NAME_BYTES then break end
+        out, count = out .. letter, count + 1
+    end
+    out = strtrim(out)
+    local blocked = BlockedIn(out)
+    if not blocked then addon.db.summons.name = out end
+    return blocked
+end
+
 local function Offer()
     local place, price = Summons:Place(), addon.db.summons.price
     local map, x, y = Summons:Position()
@@ -222,10 +283,10 @@ local function Offer()
     if seats == 0 then seats = nil end
     local kind, state = Kind(), Summons:IsBusy() and "busy" or "open"
     local text = Message("D", place, map, x and math.floor(x * 1000 + 0.5), y and math.floor(y * 1000 + 0.5), price,
-        "summon", state, 3, seats, side, SPEAKS, "", 0, "1", (Plain(GetRealmName()) or ""):gsub("[^%w ]", ""), "1",
-        "", "", "", "", "", addon.db.summons.rides > 0 and addon.db.summons.rides or "", "", "", "", "", Home(),
+        net:Name(), state, 3, seats, side, SPEAKS, "", 0, "1", (Plain(GetRealmName()) or ""):gsub("[^%w ]", ""), "1",
+        "", "", "", "", SUMMON_TIME, net:Served() > 0 and net:Served() or "", "", "", "", "", Home(),
         "", kind, "", "", kind and kind .. server)
-    return text, table.concat({ place, price, seats or "", state }, "~")
+    return text, table.concat({ place, price, seats or "", state, net:Name() }, "~")
 end
 
 local function Spread() return AGAIN * (0.9 + math.random() * 0.2) end
@@ -287,7 +348,7 @@ end
 
 local function Answer(address)
     local key, now = Key(address), GetTime()
-    if not key or not Summons:IsOpen() then return end
+    if not key or not Summons:IsOpen() or Summons:IsIgnored(key) then return end
     local text, what = Offer()
     local last = answered[key]
     if last and last.what == what and now - last.at < ASKED_AGAIN then return end
@@ -480,9 +541,11 @@ local function Heard(kind, fields, address, key, i)
         Summons:Request(net, { key = key, name = Person(address), address = address, id = fields[1], place = fields[2],
             price = tonumber(fields[3]), sure = true, grouped = grouped })
     elseif kind == "C" then
-        Summons:Cancelled(net, key, fields[1])
+        Summons:Cancelled(net, key, fields[1], fields[2] == "n" and "declined" or fields[2] == "t" and "late" or nil)
     elseif kind == "V" and fields[1] == "nosummon" then
         Summons:NoSummon(key)
+    elseif kind == "L" then
+        Landed(key, fields[1])
     end
 end
 
@@ -649,7 +712,7 @@ function stand.Drive.NetBeacon()
         queue = 0, ahead = 0, seats = seats > 0 and seats or nil }
 end
 
-function stand.Drive.RankCount() return addon.db.summons.rides end
+function stand.Drive.RankCount() return net:Served() end
 function stand.Drive.IsCrewKey(key) return Summons:IsHelper(key) end
 function stand.Drive.Find(name) return Summons:Ride(Key(name)) end
 
@@ -711,7 +774,7 @@ function stand.channels.Trying(i) return try ~= nil and try.i == i end
 --------------------------------------------------------------------------------
 
 -- While Wuber is on, what you set there is taken over: your price, your texts,
--- whether you sell and the kind of your server.
+-- whether you sell, your summons and the kind of your server.
 local function Import()
     local settings, wuber = addon.db.summons, _G.Wuber
     local saved = type(WuberDB) == "table" and WuberDB or {}
@@ -720,6 +783,9 @@ local function Import()
     local char = type(saved.chars) == "table" and saved.chars[Key(Summons.NameOf("player")) or ""]
     if type(char) == "table" and (tonumber(char.price) or 0) >= Summons.LOWEST then settings.price = char.price end
     if type(char) == "table" and char.drive then settings.sells[UnitGUID("player")] = true end
+    if type(char) == "table" and type(char.service) == "string" and net:Name() == "" then net:SetName(char.service) end
+    local rank = type(char) == "table" and type(char.rank) == "table" and tonumber(char.rank.n)
+    if rank and rank > net:Served() then net:SetServed(rank) end
     local texts = type(saved.drive) == "table" and saved.drive.templates
     for _, name in ipairs({ "greet", "thanks", "tip" }) do
         local text = type(texts) == "table" and texts[name]

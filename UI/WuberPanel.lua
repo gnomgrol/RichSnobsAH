@@ -525,7 +525,7 @@ local PLACE_COLUMNS = {
     { "Drivers", "drivers", 146, 46 },
     { "Rides/h", "perHour", 196, 50 },
     { "Price", "price", 250, 86 },
-    { "Gold/h", "gold", 340, 66 },
+    { "Your g/h", "yours", 340, 66 },
 }
 
 -- From few to many: one hue, from near the window's own dark to light.
@@ -555,10 +555,10 @@ local function Listened(seconds)
 end
 
 -- A number of a place or of one hour there, as text.
-local FORMATS = { drivers = Rate, perHour = Rate, price = Price, gold = Gold }
+local FORMATS = { drivers = Rate, perHour = Rate, price = Price, yours = Gold }
 
 -- What the hours are colored by: the column sorted by.
-local function Colored() return FORMATS[sortBy] and sortBy or "gold" end
+local function Colored() return FORMATS[sortBy] and sortBy or "yours" end
 
 local function OnPlaceEnter(row)
     local data = row.data
@@ -577,7 +577,7 @@ local function OnPlaceEnter(row)
         end
         if data.seconds then Line("Rides", ("%d in %s"):format(data.rides, Listened(data.seconds))) end
     end
-    if data.gold then Line("Gold/h per driver", Gold(data.gold)) end
+    if data.yours then Line("Your g/h", Gold(data.yours)) end
     GameTooltip:Show()
 end
 
@@ -589,7 +589,7 @@ local function OnHourEnter(cell)
     if hour then
         for i = 2, #PLACE_COLUMNS do
             local key = PLACE_COLUMNS[i][2]
-            Line(key == "gold" and "Gold/h per driver" or PLACE_COLUMNS[i][1], FORMATS[key](hour[key]))
+            Line(PLACE_COLUMNS[i][1], FORMATS[key](hour[key]))
         end
         Line("Rides", ("%d in %s"):format(hour.rides, Listened(hour.seconds)))
     else
@@ -631,7 +631,7 @@ local function UpdatePlace(row, data)
     local nobody = not data.hours and data.drivers == 0 and data.rides == 0
     local texts = {
         data.name, data.hours and Rate(data.drivers) or tostring(data.drivers), nobody and "-" or Rate(data.perHour),
-        Price(data.price), nobody and "-" or Gold(data.gold),
+        Price(data.price), nobody and "-" or Gold(data.yours),
     }
     for i, cell in ipairs(row.cells) do
         cell:SetText(texts[i])

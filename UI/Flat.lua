@@ -602,9 +602,9 @@ function Flat.Menu(owner, items)
     for i, item in ipairs(items) do
         local row = MenuRow(i)
         row.item = item
-        row.label:SetFontObject(Font(12, not item.click))
+        row.label:SetFontObject(Font(item.click and 12 or 10))
         row.label:SetText(item.text)
-        row.label:SetTextColor(unpack(item.off and COLORS.dim or item.color or COLORS.text))
+        row.label:SetTextColor(unpack((item.off or not item.click) and COLORS.dim or item.color or COLORS.text))
         row.check:SetShown(item.on == true)
         row.over:Hide()
         row:SetEnabled(item.click ~= nil and not item.off)

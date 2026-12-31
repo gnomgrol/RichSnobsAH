@@ -608,9 +608,11 @@ end
 
 -- All places with drivers, riders who want one, or rides in the last hour:
 -- { name, here, drivers, open, busy, waiting, wanted, low, price, high, rides,
--- seconds, perHour, gold }, wanted being the riders no driver has served, price
--- the usual one, seconds how long the rides were counted, and gold what a driver
--- takes an hour, both prices in copper.
+-- seconds, perHour, yours }, wanted being the riders no driver has served, price the
+-- usual one, seconds how long the rides were counted, and yours what you would take
+-- an hour: the gold of all of them in the last one, shared by those there now and
+-- you. What a driver there took while being there says little: one ride in a short
+-- visit is a lot an hour.
 function Wuber:Places()
     local out, by, here = {}, {}, PlaceKey(self.place or "")
     local function Place(name)
@@ -623,18 +625,21 @@ function Wuber:Places()
     end
     for _, known in ipairs(Ask("DriverList.PlaceSummary") or {}) do
         local row = Place(known.place)
-        row.drivers, row.open, row.busy, row.waiting = known.drivers, known.open, known.busy, known.waiting
+        -- Whoever is paused takes nobody.
+        row.drivers, row.open, row.busy, row.waiting = known.open + known.busy, known.open, known.busy, known.waiting
         row.wanted, row.low, row.price, row.high = known.bountyRiders, known.lo, known.mid, known.hi
+        row.mine = known.mine
         -- Yours isn't among Wuber's prices.
         if known.mine and not row.price then row.price = self.mine and self.mine.price end
     end
     for _, place in pairs(traffic and traffic.places or {}) do
-        local rides, seconds, gold = Sum(place.slots)
-        if rides > 0 or seconds > 0 then
+        local rides, taking, gold = Sum(place.slots)
+        if rides > 0 or taking > 0 then
             local row = Place(place.name)
             row.rides, row.seconds = rides, Listened()
             row.perHour = PerHour(rides, row.seconds)
-            row.gold = PerHour(gold, seconds)
+            local all = PerHour(gold, row.seconds)
+            row.yours = all and all / math.max(1, row.open + row.busy + (row.mine and 0 or 1))
         end
     end
     return out
@@ -643,9 +648,9 @@ end
 local past = {} -- [days] = { minute, rows, heard }: what Past worked out last
 
 -- All places with drivers or rides in the last days, or ever without a number:
--- { name, here, drivers, rides, mine, seconds, perHour, price, gold, hours },
--- and the seconds you listened. drivers is how many there were on average, price
--- what a ride brought, gold what a driver took an hour. hours[0 to 23, by your
+-- { name, here, drivers, rides, mine, seconds, perHour, price, yours, hours }, and
+-- the seconds you listened. drivers is how many there were on average, price what a
+-- ride brought, yours what you would take an hour as one more of them. hours[0 to 23, by your
 -- clock] has the same for that hour of the day, each number nil while too little
 -- was heard. The rows are the same ones for a minute.
 function Wuber:Past(days)
@@ -673,12 +678,14 @@ function Wuber:Past(days)
     -- The numbers for some of these hours, from what was summed up in them.
     local function Rates(sums, listened)
         local enough = listened >= ENOUGH
+        -- Your time there is among theirs. How long it was isn't kept: about your part of the rides.
+        local own = sums.rides > 0 and math.min(listened, sums.seconds * sums.mine / sums.rides) or 0
         return {
             rides = sums.rides, mine = sums.mine, seconds = listened,
             drivers = enough and sums.seconds / listened or nil,
             perHour = PerHour(sums.rides, listened),
             price = sums.rides > 0 and sums.silver * 100 / sums.rides or nil,
-            gold = enough and PerHour(sums.silver * 100, sums.seconds) or nil,
+            yours = enough and sums.silver * 100 * 3600 / (sums.seconds + listened - own) or nil,
         }
     end
     local rows, here = {}, PlaceKey(self.place or "")

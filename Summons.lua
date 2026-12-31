@@ -8,7 +8,8 @@
 --   casting  the ritual runs; your clickers have to click the portal
 --   offered  the summon is up, they have to take it
 --   landed   they stand beside you and pay by trade
---   paid     thanked, and out of the group with the next click
+--   paid     thanked, and out of the group with the next click; with over set
+--            nothing was paid, for they said no or you did
 --
 -- How riders find you is not known here. Each way is a net of its own: riders
 -- with Wuber (SummonsWuber.lua) and whispers (SummonsChat.lua), and the next
@@ -51,11 +52,13 @@ local TRADE_DISTANCE = 2     -- for CheckInteractDistance
 
 local INVITE_LASTS = 60      -- seconds an invite may stay without an answer
 local OFFER_LASTS = 125      -- the same for a summon; the game's own box lasts 2 minutes
+local RAN_OUT = 115          -- seconds after which a no is that box closing by itself
 local NOT_CAST = 1.5         -- seconds after your click in which the cast has to start
 local PROOF = 1.5            -- seconds after the ritual in which the shard goes or the summon shows
 local TRADE_AFTER = 1        -- seconds after they land until the trade opens
 local TRADE_AGAIN = 20       -- seconds until it is opened once more
 local TRADE_TRIES = 2        -- times it opens by itself
+local UNPAID = 60            -- seconds beside you without paying until you hear of it
 local TRADE_DONE = 3         -- seconds in which "Trade complete" belongs to the trade that closed
 local OLD_PRICE = 360        -- seconds a price you asked before still counts
 local GONE = 660             -- seconds without a word until a driver is off the list
@@ -435,7 +438,7 @@ end
 
 local function Call(name)
     if not Leads() or Summons:Seats() == 0 then return end
-    if pcall(C_PartyInfo.InviteUnit, name) then called[name:lower()] = GetTime() end
+    if pcall(C_PartyInfo.InviteUnit, name) then called[Key(name)] = GetTime() end
 end
 
 -- Invites those who aren't in your group yet.
@@ -523,6 +526,13 @@ local function TellNo(ride, reason)
     end
 end
 
+-- Nothing is owed: out of the group with your next click. up: the summon is still
+-- there for them to take, and then they owe it.
+local function End(ride, note, up)
+    ride.over, ride.up = true, up
+    Set(ride, "paid", note)
+end
+
 -- Whoever is a clicker from now on stays in the group and is no rider any more.
 function Summons:NoRider(key)
     local ride = self:Ride(key)
@@ -542,13 +552,79 @@ end
 function Summons:Refuse(ride, reason)
     TellNo(ride, reason)
     if members[ride.key] then
-        ride.over = true
-        Set(ride, "paid", "Cancelled")
+        End(ride, "To remove")
     else
         Drop(ride)
         TellQueue()
         Changed()
     end
+end
+
+--------------------------------------------------------------------------------
+-- Who didn't pay, and whom you don't want again
+--------------------------------------------------------------------------------
+
+local debts = {} -- { key, name, owed }, until they pay or you have seen it
+
+local function Settled(key)
+    for i, debt in ipairs(debts) do
+        if debt.key == key then table.remove(debts, i) return end
+    end
+end
+
+-- You hear of it once a ride, and see it again when they leave.
+local function Owes(ride)
+    local known
+    for _, debt in ipairs(debts) do known = known or debt.key == ride.key and debt end
+    if not known then
+        known = { key = ride.key, name = ride.name }
+        debts[#debts + 1] = known
+    end
+    known.owed = Summons:Due(ride)
+    if not ride.alerted then
+        ride.alerted = true
+        addon:Fire("SUMMONS_UNPAID", ride)
+    end
+    Draw()
+end
+
+function Summons:Debt() return debts[1] end
+
+function Summons:CloseDebt()
+    table.remove(debts, 1)
+    Draw()
+end
+
+-- The names, the latest last.
+function Summons:Ignored() return Settings().ignored end
+
+function Summons:IsIgnored(key)
+    for i, name in ipairs(Settings().ignored) do
+        if Key(name) == key then return i end
+    end
+end
+
+function Summons:Ignore(name)
+    name = Proper(name)
+    local key = Key(name)
+    if not key then return end
+    if not self:IsIgnored(key) then table.insert(Settings().ignored, name) end
+    Settled(key)
+    local ride = self:Ride(key)
+    if ride and (ride.state ~= "paid" or ride.over) then
+        TellNo(ride)
+        if members[key] then End(ride, "Ignored") else
+            Drop(ride)
+            TellQueue()
+        end
+    end
+    Changed()
+end
+
+function Summons:Unignore(name)
+    local i = self:IsIgnored(Key(name))
+    if i then table.remove(Settings().ignored, i) end
+    Draw()
 end
 
 -- What this request is to cost: your price, or the one they saw when it was
@@ -570,6 +646,10 @@ function Summons:Request(net, who)
         return
     end
     local ride = self:Ride(who.key)
+    if not ride and self:IsIgnored(who.key) then
+        if net.Refuse then net:Refuse(who, "busy") end
+        return self:Note(("%s ignored"):format(who.name), "bad")
+    end
     who.net = net.name
     if ride and ride.state == "paid" then
         Drop(ride)
@@ -613,31 +693,55 @@ function Summons:Request(net, who)
     Changed()
 end
 
--- They called it off.
-function Summons:Cancelled(net, key, id)
-    local ride = self:Ride(key)
-    if not ride or ride.net ~= net.name or ride.id ~= id or ride.state == "paid" then return end
-    if members[key] then
-        ride.over = true
-        Set(ride, "paid", "Cancelled")
-    else
-        Drop(ride)
-        TellQueue()
-        Changed()
-    end
-end
+local function BadNote(ride, why) Summons:Note(("%s: %s"):format(ride.name, why:lower()), "bad") end
 
-local function Failed(ride, why)
+-- quiet: their addon knows.
+local function Failed(ride, why, quiet)
+    -- Called off during the ritual, and then it brought nobody.
+    if ride.over then return End(ride, "Cancelled") end
     ride.fails = ride.fails + 1
     Set(ride, "waiting", why)
-    Summons:Note(("%s: %s"):format(ride.name, why:lower()), "bad")
-    TellRide(ride, "Stage", "failed")
+    BadNote(ride, why)
+    if not quiet then TellRide(ride, "Stage", "failed") end
+end
+
+-- The summon was up and didn't bring them. Others go before them from now on.
+local function Missed(ride, why, quiet)
+    ride.missed = (ride.missed or 0) + 1
+    Failed(ride, why, quiet)
+end
+
+local function Declined(ride)
+    End(ride, "Declined")
+    BadNote(ride, "declined")
+end
+
+-- They called it off. why: "declined", they said no to the summon; "late", their
+-- addon gave up on it and they said nothing.
+function Summons:Cancelled(net, key, id, why)
+    local ride, member = self:Ride(key), members[key]
+    if not ride or ride.net ~= net.name or ride.id ~= id or ride.state == "paid" then return end
+    if not member then
+        Drop(ride)
+        TellQueue()
+        return Changed()
+    end
+    -- Whoever took the summon still owes it.
+    if ride.state == "landed" or ride.state == "offered" and Answered(member.unit) == "taken" then return end
+    if why == "late" then
+        if ride.state == "offered" then Missed(ride, "Summon expired", true) end
+    elseif why == "declined" then
+        Declined(ride)
+    else
+        End(ride, "Cancelled", ride.state == "offered" or nil)
+        BadNote(ride, "cancelled")
+    end
 end
 
 -- Their game shows no summon although you saw it go out.
 function Summons:NoSummon(key)
     local ride = self:Ride(key)
-    if ride and ride.state == "offered" then Failed(ride, "No summon arrived") end
+    if ride and ride.state == "offered" then Missed(ride, "No summon arrived") end
 end
 
 -- Somebody of your group you want to summon, without a request.
@@ -669,7 +773,8 @@ end
 
 -- One more summon for somebody who has had one, or came by themselves.
 function Summons:Again(ride)
-    ride.anyway, ride.walked = true, nil
+    ride.anyway, ride.walked, ride.over, ride.alerted = true, nil, nil, nil
+    Settled(ride.key)
     Set(ride, "waiting")
 end
 
@@ -734,6 +839,7 @@ local function Started()
     if cast.started then return end
     cast.started = true
     if ride then
+        ride.tried = true
         Set(ride, "casting")
         TellRide(ride, "Stage", "summoning")
         -- Once a ride: a second try after a failed one is no news to them.
@@ -816,6 +922,12 @@ end
 
 function Summons:Trade() return trade end
 
+local function Arrived(ride)
+    ride.over, ride.landed = nil, GetTime()
+    Set(ride, "landed")
+    TellRide(ride, "Stage", "arrived")
+end
+
 function Summons:Due(ride) return math.max(0, ride.price - ride.paid) end
 
 addon:On("TRADE_SHOW", function()
@@ -825,10 +937,7 @@ addon:On("TRADE_SHOW", function()
         purse = Count(GetMoney) }
     -- Here all the same, however they came.
     local ride = trade.ride
-    if ride and (ride.state == "waiting" or ride.state == "offered") then
-        Set(ride, "landed")
-        TellRide(ride, "Stage", "arrived")
-    end
+    if ride and (ride.state == "waiting" or ride.state == "offered") then Arrived(ride) end
     if ride then ride.trades = math.max(ride.trades, 1) end
     TradeChanged()
 end)
@@ -885,6 +994,8 @@ end
 
 function Summons:Thank(ride)
     local settings = Settings()
+    ride.over = nil
+    Settled(ride.key)
     settings.rides, settings.gold, settings.paid = settings.rides + 1, settings.gold + ride.paid, time()
     served = served + 1
     self:Note(("%s paid %s"):format(ride.name, addon.PlainMoney(ride.paid)), "money")
@@ -905,6 +1016,17 @@ end
 local function CanCast(ride)
     local member = members[ride.key]
     return ride.state == "waiting" and member and member.online and not ride.walked
+end
+
+-- Who of them is summoned next: the first in the list, those who missed one last.
+local function NextOf(list, busy)
+    local best
+    for _, ride in ipairs(list) do
+        if CanCast(ride) and not (busy and ride.note) and (not best or (ride.missed or 0) < (best.missed or 0)) then
+            best = ride
+        end
+    end
+    return best
 end
 
 -- { kind, ride, macro, leaving }: "summon" and "remove" are macros, "accept" takes
@@ -929,16 +1051,15 @@ function Summons:Next()
     -- it would keep you from the money.
     -- Clickers go first, for the others need them at the portal.
     for _, list in ipairs(cast and {} or { lifts, rides }) do
-        for _, ride in ipairs(list) do
-            if CanCast(ride) and not (busy and ride.note) then
-                lines[#lines + 1] = "/target [@" .. members[ride.key].unit .. "]"
-                lines[#lines + 1] = "/cast " .. (C_Spell.GetSpellName(RITUAL) or "Ritual of Summoning")
-                return { kind = "summon", ride = ride, macro = table.concat(lines, "\n"), leaving = leaving }
-            end
+        local ride = NextOf(list, busy)
+        if ride then
+            lines[#lines + 1] = "/target [@" .. members[ride.key].unit .. "]"
+            lines[#lines + 1] = "/cast " .. (C_Spell.GetSpellName(RITUAL) or "Ritual of Summoning")
+            return { kind = "summon", ride = ride, macro = table.concat(lines, "\n"), leaving = leaving }
         end
     end
     if busy then
-        if busy.state ~= "paid" and not trade.giving and not trade.mine
+        if (busy.state ~= "paid" or busy.over) and not trade.giving and not trade.mine
             and trade.money > 0 and trade.money >= self:Due(busy) then
             return { kind = "accept", ride = busy }
         end
@@ -964,9 +1085,10 @@ end
 
 local function Left(ride)
     if ride.state == "paid" then
-        TellRide(ride, "Stage", "done")
+        if not ride.over then TellRide(ride, "Stage", "done") end
     elseif ride.state == "landed" then
         Summons:Note(ride.name .. " left without paying", "bad")
+        Owes(ride)
     end
     Drop(ride)
 end
@@ -1045,16 +1167,24 @@ local function LookAt(ride, now)
         local answer = Answered(member.unit)
         if answer == "up" or answer == "taken" then ride.up = true end
         if Near(member.unit) then
-            Set(ride, "landed")
-            TellRide(ride, "Stage", "arrived")
+            Arrived(ride)
+        elseif age > OFFER_LASTS or answer == "refused" and age > RAN_OUT then
+            Missed(ride, "Summon expired")
         elseif answer == "refused" and (ride.up or age > NEW_ANSWER) then
-            Failed(ride, "Summon declined")
-        elseif age > OFFER_LASTS then
-            Failed(ride, "Summon expired")
+            -- Whoever paid before gets another one.
+            if ride.paid > 0 then Missed(ride, "Declined") else Declined(ride) end
         end
-    elseif ride.state == "landed" and ride.trades < TRADE_TRIES and age >= TRADE_AFTER
-        and now - (ride.traded or -TRADE_AGAIN) >= TRADE_AGAIN then
-        Summons:OpenTrade(ride)
+    elseif ride.state == "paid" and ride.over and ride.up and Answered(member.unit) == "taken" then
+        -- Called off while the summon was up, and then taken.
+        ride.over = nil
+        Set(ride, "offered")
+    elseif ride.state == "landed" then
+        if not ride.alerted and now - (ride.landed or ride.at) >= UNPAID and not (trade and trade.ride == ride) then
+            Owes(ride)
+        end
+        if ride.trades < TRADE_TRIES and age >= TRADE_AFTER and now - (ride.traded or -TRADE_AGAIN) >= TRADE_AGAIN then
+            Summons:OpenTrade(ride)
+        end
     end
 end
 

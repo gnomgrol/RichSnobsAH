@@ -96,7 +96,6 @@ local function DriverMenu(row)
     local mine, why = Wuber.mine, Wuber:AskBlock(data)
     local differs = mine ~= nil and mine.price ~= data.price
     Flat.Menu(row, {
-        { text = data.name },
         { text = differs and ("%s to %s"):format(data.price < mine.price and "Lower" or "Raise", Money(data.price)) or "Same price",
             off = not differs, click = function() Wuber:Match(data.price) end },
         { text = why and "Ask to go up: " .. why or "Ask to go up", off = why ~= nil,
@@ -241,7 +240,6 @@ local function OnDriverClick(row)
     if not driver then return Summons.Map:Open(row.data.place, row.data) end
     local wait = Summons:PortWait(driver)
     Flat.Menu(row, {
-        { text = driver.name },
         { text = "Book", off = not row.data.free, click = function() Summons:Book(driver) end },
         { text = wait > 0 and ("Ask by whisper (%d s)"):format(wait) or "Ask by whisper", off = wait > 0 or InCombatLockdown(),
             click = function() Summons:WhisperPort(driver) end },
@@ -542,6 +540,10 @@ function channels:Draw()
             if driver.state == "open" then low = math.min(low or driver.price, driver.price) end
         end
         card.price:SetText(low and Money(low) or "")
+        -- A price with copper leaves no room for the word.
+        if low and card.players:GetStringWidth() + card.price:GetStringWidth() > card:GetWidth() - 24 then
+            card.players:SetText(tostring(data.players))
+        end
     end
     for i, card in ipairs(self.cards) do card:SetShown(known[i] ~= nil) end
     local rows = {}
@@ -559,10 +561,12 @@ end
 local places = Page("Places")
 local PERIODS = { { "Last hour" }, { "7 days", 7 }, { "All" } } -- the second: days, for Wuber:Past
 local VIEW = Wuber.PLACE_VIEW -- its colors and how the numbers are written
-local HOURS_LEFT, HOUR, NAME = 338, 9, 138
--- The head, what it sorts by, its right edge, or the left one for the names.
-local COLUMNS = { { "Place", "name", 10, true }, { "Drivers", "drivers", 176 }, { "Rides/h", "perHour", 226 },
-    { "Price", "price", 280 }, { "Gold/h", "gold", 330 } }
+local HOURS_LEFT, HOUR, NAME = 332, 9, 138 -- the hours end where the scroll bar has its room
+-- The head, what it sorts by, its right edge beside the hours and without them, or
+-- for the names the left one and twice how wide they are.
+local COLUMNS = { { "Place", "name", 10, NAME, 210 }, { "Drivers", "drivers", 168, 280 }, { "Rides/h", "perHour", 217, 365 },
+    { "Price", "price", 271, 450 }, { "Your g/h", "yours", 325, 536 } }
+local HEAD = 52 -- how wide a head is, but for the names
 
 local function Short(copper) return copper and Money(math.floor(copper / 100 + 0.5) * 100) or "-" end
 local function Whole(copper) return copper and math.floor(copper / 10000 + 0.5) .. "g" or "?" end
@@ -581,14 +585,14 @@ local function PlaceTip(tip, row)
     tip:Row("Rides/h", Rate(from.perHour))
     if from.drivers then tip:Row("Drivers", data.hours and Rate(from.drivers) or tostring(from.drivers)) end
     if from.price then tip:Row("Price", Money(math.floor(from.price / 100 + 0.5) * 100)) end
-    if from.gold then tip:Row("Gold/h per driver", Whole(from.gold)) end
+    if from.yours then tip:Row("Your g/h", Whole(from.yours)) end
     if data.wanted and data.wanted > 0 then tip:Row("Riders waiting", tostring(data.wanted), C.warn) end
 end
 
 local function MakePlace(row)
     row.cells, row.hours = {}, {}
     for i, column in ipairs(COLUMNS) do
-        row.cells[i] = column[4] and Cell(row, column[3], NAME, true) or Cell(row, column[3], 50)
+        row.cells[i] = Cell(row, column[3], 50, i == 1)
     end
     for hour = 0, 23 do
         local cell = Flat.Shape(row, nil, C.white, 0.04, "ARTWORK")
@@ -596,9 +600,6 @@ local function MakePlace(row)
         cell:SetPoint("LEFT", HOURS_LEFT + hour * HOUR, 0)
         row.hours[hour] = cell
     end
-    row.bar = Flat.Shape(row, "round5", C.accent, 1, "ARTWORK")
-    row.bar:SetHeight(10)
-    row.bar:SetPoint("LEFT", HOURS_LEFT, 0)
     Flat.Hover(row, PlaceTip)
     -- From one hour to the next.
     row:SetScript("OnUpdate", function(self)
@@ -612,15 +613,17 @@ end
 
 local function DrawPlace(row, data)
     local texts = { data.name, data.hours and Rate(data.drivers) or tostring(data.drivers), Rate(data.perHour),
-        Short(data.price), Whole(data.gold) }
+        Short(data.price), Whole(data.yours) }
     for i, cell in ipairs(row.cells) do
+        local column = COLUMNS[i]
+        if i == 1 then
+            cell:SetWidth(data.hours and column[4] or column[5])
+        else
+            cell:SetPoint("LEFT", (data.hours and column[3] or column[4]) - 50, 0)
+        end
         cell:SetText(texts[i])
         cell:SetTextColor(unpack(data.here and C.accent or (texts[i] == "?" or texts[i] == "-") and C.dim or C.text))
     end
-    -- The last hour has no hours to show: a bar as long as the number sorted by.
-    local long = not data.hours and data[places.colored]
-    row.bar:SetShown(long ~= nil and long ~= false and long > 0)
-    row.bar:SetWidth(math.max(10, (long or 0) / places.most * 24 * HOUR))
     for hour = 0, 23 do
         local cell, one = row.hours[hour], data.hours and data.hours[hour]
         local value = one and one[places.colored]
@@ -635,7 +638,7 @@ local function DrawPlace(row, data)
 end
 
 function places:Create(frame)
-    self.sort, self.period = "perHour", 1
+    self.sort, self.period = "yours", 1
     self.choice = Flat.Choice(frame, { "Last hour", "7 days", "All" }, function(index)
         self.period = index
         Summons.Draw()
@@ -645,9 +648,8 @@ function places:Create(frame)
     self.heads = {}
     for i, column in ipairs(COLUMNS) do
         local head = CreateFrame("Button", nil, frame)
-        head:SetSize(column[4] and 124 or 46, 16)
-        head:SetPoint("TOPLEFT", column[4] and column[3] or column[3] - 46, -38)
-        head.text = Flat.Text(head, 11, nil, column[4] and "LEFT" or "RIGHT")
+        head:SetSize(i == 1 and 108 or HEAD, 16)
+        head.text = Flat.Text(head, 11, nil, i == 1 and "LEFT" or "RIGHT")
         head.text:SetAllPoints()
         head.text:SetText(column[1])
         head:SetScript("OnClick", function()
@@ -692,19 +694,18 @@ function places:Draw()
         if sort ~= "name" and (a[sort] or -1) ~= (b[sort] or -1) then return (a[sort] or -1) > (b[sort] or -1) end
         return a.name < b.name
     end)
-    self.colored = VIEW.FORMATS[sort] and sort or "gold"
+    self.colored = VIEW.FORMATS[sort] and sort or "yours"
     local most = past and VIEW.Most(list, self.colored) or nil
-    self.most = most or 0
-    for _, row in ipairs(past and {} or list) do self.most = math.max(self.most, row[self.colored] or 0) end
-    if self.most == 0 then self.most = 1 end
+    self.most = most or 1
     self.clock:SetShown(past)
     self.scale:SetShown(most ~= nil)
     for i, head in ipairs(self.heads) do
+        head:SetPoint("TOPLEFT", i == 1 and COLUMNS[i][3] or (past and COLUMNS[i][3] or COLUMNS[i][4]) - HEAD, -38)
         head.text:SetTextColor(unpack(COLUMNS[i][2] == sort and C.text or C.dim))
         if COLUMNS[i][2] == self.colored then self.scale.name:SetText(COLUMNS[i][1]) end
     end
     if most then
-        self.scale.most:SetText((self.colored == "price" and Short(most) or self.colored == "gold" and Whole(most) or Rate(most)) .. "+")
+        self.scale.most:SetText((self.colored == "price" and Short(most) or self.colored == "yours" and Whole(most) or Rate(most)) .. "+")
     end
     self.list:SetData(list, "No data")
 end
@@ -889,6 +890,26 @@ local function OnPostChannel(self)
     Flat.Menu(self, items)
 end
 
+-- Whom you ignore, the latest first, some at a time.
+local IGNORED_ROWS = 12
+local function OnIgnored(self, from)
+    local names, items = Summons:Ignored(), {}
+    from = from or #names
+    for i = from, math.max(1, from - IGNORED_ROWS + 1), -1 do
+        local name = names[i]
+        items[#items + 1] = { text = name, click = function()
+            Flat.Menu(self, { { text = "Delete", color = C.bad, click = function() Summons:Unignore(name) end } })
+        end }
+    end
+    if from > IGNORED_ROWS then
+        items[#items + 1] = { text = "More", color = C.accent, click = function() OnIgnored(self, from - IGNORED_ROWS) end }
+    end
+    items[#items + 1] = { text = "Add name", color = C.accent, click = function()
+        Flat.Ask(self, "Ignore", "", function(text) Summons:Ignore(text) end)
+    end }
+    Flat.Menu(self, items)
+end
+
 function settings:Create(frame)
     self.inputs = {}
     for i, entry in ipairs(TEXTS) do
@@ -910,6 +931,32 @@ function settings:Create(frame)
     self.undercut:SetPoint("TOPLEFT", 0, -top)
     self.afk = Flat.Switch(frame, "AFK alert", function(on) addon.db.wuber.afkAlert = on end)
     self.afk:SetPoint("TOPLEFT", 0, -top - 30)
+    self.ignored = Flat.Button(frame, "", 110, 28, "soft", function(button) OnIgnored(button) end)
+    self.ignored:SetPoint("TOPRIGHT", 0, -top)
+    local name = Flat.Text(frame, 12, C.soft)
+    name:SetPoint("TOPLEFT", 0, -top - 68)
+    name:SetText("Your name")
+    self.title = Flat.Input(frame, 230, 28, function(text)
+        local blocked = Summons.Wuber:SetName(text)
+        self.blocked:SetText(blocked and "Blocked: " .. blocked or "")
+    end, false, 24)
+    self.title:SetPoint("LEFT", name, "RIGHT", 12, 0)
+    self.title.hint:SetText(Summons.NameOf("player") or "")
+    self.title:HookScript("OnEditFocusGained", function() self.blocked:SetText("") end)
+    function self.title:Reset() self:SetText(Summons.Wuber:Name()) end
+    self.inputs[#self.inputs + 1] = self.title
+    self.blocked = Flat.Text(frame, 11, C.warn)
+    self.blocked:SetPoint("TOPLEFT", self.title, "BOTTOMLEFT", 10, -5)
+    local served = Flat.Text(frame, 12, C.soft)
+    served:SetPoint("LEFT", self.title, "RIGHT", 28, 0)
+    served:SetText("Total rides")
+    self.served = Flat.Input(frame, 76, 28, function(text)
+        if tonumber(text) then Summons.Wuber:SetServed(tonumber(text)) end
+    end, false, 5)
+    self.served:SetNumeric(true)
+    self.served:SetPoint("LEFT", served, "RIGHT", 12, 0)
+    function self.served:Reset() self:SetText(tostring(Summons.Wuber:Served())) end
+    self.inputs[#self.inputs + 1] = self.served
 
     self.channel = Flat.Button(frame, "", 200, 28, "soft", OnPostChannel)
     self.channel:SetPoint("TOPLEFT", self.inputs[1], "BOTTOMLEFT", 0, -6)
@@ -928,6 +975,7 @@ function settings:Draw()
     end
     self.undercut:SetOn(addon.db.wuber.alert)
     self.afk:SetOn(addon.db.wuber.afkAlert)
+    self.ignored:SetText(("Ignored %d"):format(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
     self.post:SetText(wait > 0 and wait .. " s" or "Post")
     self.post:SetEnabled(channel ~= nil and wait == 0 and addon.db.summons.texts.advert ~= "")

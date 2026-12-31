@@ -27,7 +27,9 @@ local CHANNELS_TOP = RIDERS_TOP + 24 + RIDER_HEIGHT * RIDER_ROWS + 12
 local CHIP_WIDTH, CHIP_HEIGHT, CHIP_GAP, CHIP_COLUMNS = 46, 32, 4.8, 6 -- the channels
 local DRIVERS_TOP = CHANNELS_TOP + 20 + 2 * CHIP_HEIGHT + CHIP_GAP + 14
 local DRIVER_HEIGHT, DRIVER_ROWS = 22, 7
+local PRICE_WIDTH = 60 -- of a driver's price, so that the rides beside it line up
 local ACCEPT_X = -68 -- the middle of the game's Accept, from the middle of the screen
+local DEBT_HEIGHT = 56 -- who didn't pay: over the first row of the channels
 local AFK_SOON = 60                 -- seconds before it in which the time until AFK is red
 
 local STATES = { asks = "Asking", queued = "In line", invited = "Invited", waiting = "To summon", casting = "Summoning",
@@ -266,12 +268,14 @@ Summons.Tell = Tell
 
 local function OnRiderClick(row)
     local data = row.data
-    local ride, items = data.ride, { { text = data.name } }
+    local ride, items = data.ride, {}
     local function Item(text, click, color) items[#items + 1] = { text = text, click = click, color = color } end
     if not ride then
         Item("Summon", function() Summons:AddMember(data.key) end)
     elseif ride.state == "asks" then
         Item("Invite", function() Summons:Accept(ride) end)
+    elseif ride.over then
+        Item("Summon again", function() Summons:Again(ride) end)
     elseif ride.inGroup and ride.state ~= "paid" then
         if ride.state ~= "waiting" or ride.walked then Item("Summon again", function() Summons:Again(ride) end) end
         Item("Open trade", function() Summons:OpenTrade(ride) end)
@@ -282,6 +286,7 @@ local function OnRiderClick(row)
     if ride and ride.state ~= "paid" then
         Item(ride.inGroup and "Remove" or "Decline", function() Summons:Refuse(ride) end, C.bad)
     end
+    if ride then Item("Ignore", function() Summons:Ignore(ride.name) end, C.bad) end
     Flat.Menu(row, items)
 end
 
@@ -291,7 +296,7 @@ local function RiderTip(tip, row)
     tip:Title(ride.name)
     if ride.said then tip:Line('"' .. ride.said .. '"') end
     if ride.fails > 0 then tip:Row("Failed summons", tostring(ride.fails)) end
-    tip:Row(STATES[ride.state], addon.Age(GetTime() - ride.at), C.soft)
+    tip:Row(ride.over and ride.note or STATES[ride.state], addon.Age(GetTime() - ride.at), C.soft)
 end
 
 local function MakeRider(row)
@@ -326,10 +331,43 @@ local function DrawRider(row, data)
         row.state:SetTextColor(unpack(C.dim))
         return
     end
-    row.state:SetText(ride.state ~= "paid" and (ride.note or ride.walked and "Arrived") or STATES[ride.state]
+    local paid = ride.state == "paid" and not ride.over
+    row.state:SetText(not paid and (ride.note or ride.walked and "Arrived") or STATES[ride.state]
         .. (ride.state == "queued" and ride.position and (" #%d"):format(ride.position) or ""))
-    row.state:SetTextColor(unpack(ride.state == "paid" and C.good or ride.note and ride.state ~= "casting" and C.bad
+    row.state:SetTextColor(unpack(paid and C.good or ride.note and ride.state ~= "casting" and C.bad
         or ride.state == "asks" and C.warn or C.soft))
+end
+
+--------------------------------------------------------------------------------
+-- Who didn't pay
+--------------------------------------------------------------------------------
+
+local function CreateDebt()
+    local card = Flat.Card(frame, C.raised)
+    card:Hide()
+    card:SetFrameLevel(frame:GetFrameLevel() + 20)
+    card:EnableMouse(true)
+    card:SetSize(INNER, DEBT_HEIGHT)
+    card:SetPoint("TOPLEFT", PAD, -CHANNELS_TOP + 4)
+    Flat.Shape(card, "ring8", C.over, 1, "BORDER"):SetAllPoints()
+    card.close = Flat.IconButton(card, "close", 24, function() Summons:CloseDebt() end)
+    card.close:SetPoint("RIGHT", -8, 0)
+    card.ignore = Flat.Button(card, "Ignore", 66, 26, "soft", function() Summons:Ignore(Summons:Debt().name) end)
+    card.ignore:SetPoint("RIGHT", card.close, "LEFT", -6, 0)
+    card.name = Flat.Text(card, 12, nil, "LEFT", true)
+    card.name:SetPoint("TOPLEFT", 12, -12)
+    card.name:SetPoint("RIGHT", card.ignore, "LEFT", -8, 0)
+    card.owed = Flat.Text(card, 11, C.bad)
+    card.owed:SetPoint("BOTTOMLEFT", 12, 12)
+    frame.debt = card
+end
+
+local function DrawDebt()
+    local debt = Summons:Debt()
+    frame.debt:SetShown(debt ~= nil)
+    if not debt then return end
+    frame.debt.name:SetText(debt.name)
+    frame.debt.owed:SetText(STATES.landed .. " " .. Money(debt.owed))
 end
 
 --------------------------------------------------------------------------------
@@ -367,7 +405,7 @@ local function OnClickers(self)
         if clicker.state ~= "here" and clicker.state ~= "off" then missing = missing + 1 end
         items[#items + 1] = { text = clicker.name, on = clicker.state == "here", color = clicker.state == "off" and C.bad
             or clicker.state == "invited" and C.warn or nil, click = function()
-            Flat.Menu(self, { { text = clicker.name },
+            Flat.Menu(self, {
                 { text = "Summon", off = clicker.state ~= "here", on = Summons:Lift(clicker.key) ~= nil,
                     click = function() Summons:LiftClicker(clicker.key) end },
                 { text = "Whisper", click = function() Tell(clicker.name) end },
@@ -428,9 +466,10 @@ end
 local function MakeDriver(row)
     row.price = Flat.Text(row, 12, nil, "RIGHT", true)
     row.price:SetPoint("RIGHT", -8, 0)
+    row.rate = Flat.Text(row, 12, nil, "RIGHT")
     row.name = Flat.Text(row, 12)
     row.name:SetPoint("LEFT", 8, 0)
-    row.name:SetPoint("RIGHT", row.price, "LEFT", -8, 0)
+    row.name:SetPoint("RIGHT", row.rate, "LEFT", -8, 0)
     row:SetScript("OnClick", Summons.DriverMenu)
     Flat.Hover(row, Summons.DriverTip)
 end
@@ -442,6 +481,9 @@ local function DrawDriver(row, data)
     row.name:SetTextColor(unpack(color))
     row.price:SetText(Money(data.price))
     row.price:SetTextColor(unpack(data.shares and C.good or color))
+    row.rate:SetPoint("RIGHT", -8 - math.max(PRICE_WIDTH, math.ceil(row.price:GetStringWidth()) + 10), 0)
+    row.rate:SetText(data.perHour and addon.Wuber.Rate(data.perHour) .. "/h" or "")
+    row.rate:SetTextColor(unpack(data.perHour and data.perHour > 0 and data.state == "open" and C.soft or C.dim))
 end
 
 -- The cheapest first, you among them while you advertise.
@@ -492,6 +534,7 @@ local function DrawNow()
         frame.wuber:SetShown(blocked ~= nil)
     end
     DrawBig()
+    DrawDebt()
     DrawLive()
     DrawAFK()
     DrawChannels()
@@ -648,6 +691,7 @@ local function Create()
     frame.drivers:SetPoint("TOPLEFT", PAD - 8, -DRIVERS_TOP - 24)
     frame.drivers:SetSize(INNER + 16, DRIVER_ROWS * DRIVER_HEIGHT)
 
+    CreateDebt()
     CreateRight()
     frame:SetScript("OnShow", function()
         Summons.looking = true
@@ -699,10 +743,15 @@ addon:Listen("SUMMONS_TICK", function()
     Flat.RefreshTip()
 end)
 
--- A new customer is in your group.
-addon:Listen("SUMMONS_JOINED", function()
-    PlaySound(SOUNDKIT and SOUNDKIT.READY_CHECK or 8960, "Master")
+local function Call(sound)
+    PlaySound(sound, "Master")
     if FlashClientIcon then FlashClientIcon() end
+end
+-- A new customer is in your group.
+addon:Listen("SUMMONS_JOINED", function() Call(SOUNDKIT and SOUNDKIT.READY_CHECK or 8960) end)
+addon:Listen("SUMMONS_UNPAID", function(ride)
+    UIErrorsFrame:AddMessage(ride.name .. ": not paid", 1, 0.82, 0)
+    Call(SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959)
 end)
 
 -- Selling goes on over a /reload, and then the window is there as well, after the
