@@ -4,7 +4,8 @@
 -- go up, who in your group isn't of your crew, and how long until the game
 -- marks you AFK, which makes Wuber show you as paused. It also works out
 -- when a price you lowered counts, and when moving between places would get
--- you paused. The panel for it docks to Wuber's own window (UI\WuberPanel.lua).
+-- you paused, and counts how many rides the drivers do, here and at all other
+-- places. The panel for it docks to Wuber's own window (UI\WuberPanel.lua).
 --
 -- Nothing of Wuber's is changed here, only in WuberChannels.lua. It is read
 -- through its one global table (drivers, places and your own listing) and its
@@ -22,6 +23,7 @@ local Wuber = {
     mine = nil,     -- your own row, nil without Wuber settings for this character
     lowest = nil,   -- the cheapest other driver's row, which Match goes to; never a paused one
     limit = nil,    -- the highest price that still shares riders with the cheapest
+    standing = nil, -- how your price stands against the others', see Standing
     sharing = 0,    -- how many free drivers share them, you included
     ahead = nil,    -- a driver in WUBER HOUR, whom riders get before you at any price
     waiting = 0,    -- riders ahead or in line with the others here
@@ -36,9 +38,19 @@ local UPDATE_EVERY = 3   -- seconds between two looks at the drivers
 local AFK_AFTER = 300    -- seconds without input until AFK, until yours is measured
 local AFK_WARNING = 60   -- seconds before it that the alert plays
 local ASK_AGAIN = 1800   -- seconds until the same driver can be asked to go up again
+local RELOAD = 110       -- the longest a /reload takes
 local STATE_ORDER = { open = 1, busy = 2 } -- the rest, paused or closed, come after
 local UNDERCUT_SOUND = SOUNDKIT and SOUNDKIT.AUCTION_WINDOW_OPEN or 5274
 local AFK_SOUND = SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959
+
+-- The rides of all drivers.
+local SLOT = 300          -- they are counted by such stretches of time, in seconds
+local SLOTS = 12          -- how many of these count
+local ENOUGH = 600        -- seconds from which on a rate says something
+local SILENCE = 900       -- seconds after which a driver's count starts anew, longer than Wuber ever keeps silent
+local LANDING = 30        -- seconds the fastest crew needs for a summon
+local COUNT = 22          -- the field of a driver's message with their count of summons
+local AT_ONCE = 5         -- rides let through on top of that, as some were under way before
 
 -- What riders remember of you.
 local PRICE_SLIP = 60     -- seconds within which a raised price can be lowered again without a wait
@@ -55,6 +67,13 @@ local said           -- what your Wuber tells riders now: dest, price, state, qu
 local prices = {}    -- [driver key] = { price, was, at }: their price, the one before and when it changed
 local told           -- the lowest price you were told of, or your own; nil starts anew
 local toldFor        -- your price then
+
+local HEARD = 300         -- seconds after the last word from any driver in which you still count as listening
+
+local traffic        -- the rides counted, see Count; nil until login
+local hour           -- the present one of those kept for good, see Keep
+local heardAt        -- when any driver was last heard
+local counts = {}    -- [driver key] = the count they last told, until the next look
 
 -- Values the game keeps secret from addons read as nil.
 local function Plain(value)
@@ -98,8 +117,11 @@ local function Ask(path, ...)
     return Results(pcall(at, ...))
 end
 
+-- Whether this was kept by this character through a /reload just now.
+local function Reloaded(kept) return kept and kept.guid == UnitGUID("player") and time() - kept.at < RELOAD end
+
 -- For WuberChannels.lua.
-Wuber.Plain, Wuber.Me, Wuber.Ask = Plain, Me, Ask
+Wuber.Plain, Wuber.Me, Wuber.Ask, Wuber.Reloaded = Plain, Me, Ask, Reloaded
 
 --------------------------------------------------------------------------------
 -- What riders remember of you
@@ -371,6 +393,299 @@ local function Place(settings)
 end
 
 --------------------------------------------------------------------------------
+-- The rides of all drivers
+--------------------------------------------------------------------------------
+
+-- With all a driver tells riders goes how many summons they have done, as
+-- confirmed by the riders' own Wuber: each rider once a day. What it grows by is
+-- the rides they did since. It is read from the messages themselves, as Wuber
+-- lets a count it doubts grow slowly, which would look like rides.
+--
+-- traffic.drivers[key] = { count, at, state, place, price, closed, slots }: what
+-- they last told and when; closed once they stopped, until they are heard again;
+-- slots are the rides at this place. traffic.places[place] = { name, slots }.
+-- A slot is { rides, seconds, gold, mine }: seconds the drivers were open or
+-- busy, gold what the rides brought, in copper, mine how many of them you did.
+
+-- One key for all the names of a place.
+local function PlaceKey(name)
+    local known = Ask("ExactPlace", name)
+    return Ask("NormPlace", type(known) == "table" and known.name or name) or name:lower()
+end
+
+local function Add(slots, rides, seconds, gold, mine)
+    local i = math.floor(time() / SLOT)
+    local slot = slots[i] or { rides = 0, seconds = 0, gold = 0, mine = 0 }
+    slots[i] = slot
+    slot.rides, slot.seconds = slot.rides + rides, slot.seconds + seconds
+    slot.gold, slot.mine = slot.gold + gold, slot.mine + mine
+end
+
+-- Rides, seconds, gold and mine of the last hour. Older slots go.
+local function Sum(slots)
+    local first, rides, seconds, gold, mine = math.floor(time() / SLOT) - SLOTS + 1, 0, 0, 0, 0
+    for i, slot in pairs(slots) do
+        if i < first then
+            slots[i] = nil
+        else
+            rides, seconds = rides + slot.rides, seconds + slot.seconds
+            gold, mine = gold + slot.gold, mine + slot.mine
+        end
+    end
+    return rides, seconds, gold, mine
+end
+
+-- How many seconds of that hour you have been listening.
+local function Listened()
+    local now = time()
+    return now - math.max(traffic.since, (math.floor(now / SLOT) - SLOTS + 1) * SLOT)
+end
+
+-- The same is kept for good by the hour: history.hours[hours since 1970] =
+-- "seconds you listened|place:rides:seconds:silver:mine;..." with the places as
+-- numbers, history.ids[place's key] = its number and history.names[number].
+-- The present hour is a table until it's over or you log out:
+-- { at, heard, places = { [number] = { rides, seconds, silver, mine } } }.
+local function Unpack(at, text)
+    local heard, rest = text:match("^(%d+)|(.*)$")
+    local out = { at = at, heard = tonumber(heard) or 0, places = {} }
+    for id, rides, seconds, silver, mine in (rest or ""):gmatch("(%d+):(%d+):(%d+):(%d+):(%d+)") do
+        out.places[tonumber(id)] = {
+            rides = tonumber(rides), seconds = tonumber(seconds), silver = tonumber(silver), mine = tonumber(mine),
+        }
+    end
+    return out
+end
+
+local function Pack()
+    local out = {}
+    for id, place in pairs(hour.places) do
+        out[#out + 1] = ("%d:%d:%d:%d:%d"):format(id, place.rides, math.floor(place.seconds + 0.5),
+            math.floor(place.silver + 0.5), place.mine)
+    end
+    if hour.heard > 0 or #out > 0 then
+        addon.db.wuber.history.hours[hour.at] = ("%d|%s"):format(hour.heard, table.concat(out, ";"))
+    end
+end
+
+local function Listening() return heardAt and GetTime() - heardAt < HEARD end
+
+-- Every second: whether another hour began, and whether you listen.
+local function TurnHour()
+    local hours, at = addon.db.wuber.history.hours, math.floor(time() / 3600)
+    if not hour or hour.at ~= at then
+        if hour then Pack() end
+        hour = Unpack(at, hours[at] or "")
+        hours[at] = nil
+    end
+    if Listening() then hour.heard = hour.heard + 1 end
+end
+
+local function Keep(key, name, rides, seconds, gold, mine)
+    if not hour or not Listening() then return end
+    local history = addon.db.wuber.history
+    local id = history.ids[key]
+    if not id then
+        id = #history.names + 1
+        history.ids[key], history.names[id] = id, name
+    end
+    local place = hour.places[id] or { rides = 0, seconds = 0, silver = 0, mine = 0 }
+    hour.places[id] = place
+    place.rides, place.seconds = place.rides + rides, place.seconds + seconds
+    place.silver, place.mine = place.silver + gold / 100, place.mine + mine
+end
+
+-- What a driver tells now. The rides since the last time belong to the place
+-- and price of then.
+local function Count(key, count, state, dest, price)
+    local now, place, driver = time(), PlaceKey(dest), traffic.drivers[key]
+    if driver and not driver.closed and now - driver.at <= SILENCE then
+        -- The copy of an older message, late on another channel.
+        if count < driver.count then return end
+        local rides, seconds = count - driver.count, now - driver.at
+        if rides <= AT_ONCE + seconds / LANDING then
+            if driver.state ~= "open" and driver.state ~= "busy" then seconds = 0 end
+            local gold, mine = rides * driver.price, key == Me() and rides or 0
+            Add(driver.slots, rides, seconds, gold, mine)
+            local at = traffic.places[driver.place]
+            Add(at.slots, rides, seconds, gold, mine)
+            Keep(driver.place, at.name, rides, seconds, gold, mine)
+        end
+    end
+    if not driver or driver.place ~= place then
+        driver = { slots = {} }
+        traffic.drivers[key] = driver
+    end
+    traffic.places[place] = traffic.places[place] or { name = dest, slots = {} }
+    driver.count, driver.at, driver.state, driver.place, driver.price = count, now, state, place, price
+    driver.closed = nil
+end
+
+-- Once Wuber has read the same messages, so its list has the place and price.
+local function CountHeard()
+    local drivers = _G.Wuber.drivers
+    for key, count in pairs(counts) do
+        local driver = type(drivers) == "table" and drivers[key]
+        if driver and driver.price and (driver.dest or "") ~= "" and not Ask("Drive.IsCrewKey", key) then
+            Count(key, count, driver.state, driver.dest, driver.price)
+        end
+        counts[key] = nil
+    end
+end
+
+local function CountOwn()
+    local me = Me()
+    if said and said.price and (said.dest or "") ~= "" then
+        Count(me, Ask("Drive.RankCount") or 0, said.state, said.dest, said.price)
+    elseif traffic.drivers[me] then
+        traffic.drivers[me].closed = true
+    end
+end
+
+local function Forget()
+    for key, driver in pairs(traffic.drivers) do
+        Sum(driver.slots)
+        if not next(driver.slots) and time() - driver.at > SILENCE then traffic.drivers[key] = nil end
+    end
+end
+
+addon:On("CHAT_MSG_ADDON", function(prefix, text, _, sender, _, _, index, name)
+    if not traffic or type(_G.Wuber) ~= "table" or Plain(prefix) ~= _G.Wuber.PREFIX then return end
+    text, sender, name = Plain(text), Plain(sender), Plain(name)
+    local what = text and sender and text:match("^([DX])~")
+    if not what then return end
+    -- A community reaches other worlds, where somebody may have the same name.
+    if not name or name == "" then name = Plain(select(2, GetChannelName(Plain(index) or 0))) end
+    if type(name) == "string" and name:lower():find("^community:") then return end
+    local key = Ask("Key", sender)
+    if not key or key == Me() then return end
+    if what == "D" then
+        heardAt = GetTime()
+        counts[key] = math.max(counts[key] or 0, tonumber((select(COUNT + 2, strsplit("~", text)))) or 0)
+    else
+        counts[key] = nil
+        if traffic.drivers[key] then traffic.drivers[key].closed = true end
+    end
+end)
+
+-- A driver's rides here in the last hour, and the seconds they took riders.
+local function RidesOf(key)
+    local driver = traffic and traffic.drivers[key]
+    if driver then return Sum(driver.slots) end
+end
+
+local function PerHour(rides, seconds)
+    return rides and seconds >= ENOUGH and rides * 3600 / seconds or nil
+end
+
+-- At your place in the last hour: rides an hour, nil before enough was heard,
+-- how many of the rides are yours, and how many there were.
+function Wuber:RidesHere()
+    local place = traffic and self.place and traffic.places[PlaceKey(self.place)]
+    if not place then return nil end
+    local rides, _, _, mine = Sum(place.slots)
+    return PerHour(rides, Listened()), mine, rides
+end
+
+-- All places with drivers, riders who want one, or rides in the last hour:
+-- { name, here, drivers, open, busy, waiting, wanted, low, price, high, rides,
+-- seconds, perHour, gold }, wanted being the riders no driver has served, price
+-- the usual one, seconds how long the rides were counted, and gold what a driver
+-- takes an hour, both prices in copper.
+function Wuber:Places()
+    local out, by, here = {}, {}, PlaceKey(self.place or "")
+    local function Place(name)
+        local key = PlaceKey(name)
+        if not by[key] then
+            by[key] = { name = name, here = key == here, drivers = 0, open = 0, busy = 0, waiting = 0, wanted = 0, rides = 0 }
+            out[#out + 1] = by[key]
+        end
+        return by[key]
+    end
+    for _, known in ipairs(Ask("DriverList.PlaceSummary") or {}) do
+        local row = Place(known.place)
+        row.drivers, row.open, row.busy, row.waiting = known.drivers, known.open, known.busy, known.waiting
+        row.wanted, row.low, row.price, row.high = known.bountyRiders, known.lo, known.mid, known.hi
+        -- Yours isn't among Wuber's prices.
+        if known.mine and not row.price then row.price = self.mine and self.mine.price end
+    end
+    for _, place in pairs(traffic and traffic.places or {}) do
+        local rides, seconds, gold = Sum(place.slots)
+        if rides > 0 or seconds > 0 then
+            local row = Place(place.name)
+            row.rides, row.seconds = rides, Listened()
+            row.perHour = PerHour(rides, row.seconds)
+            row.gold = PerHour(gold, seconds)
+        end
+    end
+    return out
+end
+
+local past = {} -- [days] = { minute, rows, heard }: what Past worked out last
+
+-- All places with drivers or rides in the last days, or ever without a number:
+-- { name, here, drivers, rides, mine, seconds, perHour, price, gold, hours },
+-- and the seconds you listened. drivers is how many there were on average, price
+-- what a ride brought, gold what a driver took an hour. hours[0 to 23, by your
+-- clock] has the same for that hour of the day, each number nil while too little
+-- was heard. The rows are the same ones for a minute.
+function Wuber:Past(days)
+    local minute, known = math.floor(time() / 60), past[days or 0]
+    if not hour then return {}, 0 end
+    if known and known.minute == minute then return known.rows, known.heard end
+    local history, places, heard = addon.db.wuber.history, {}, { all = 0 }
+    local function Sums() return { rides = 0, seconds = 0, silver = 0, mine = 0 } end
+    local function Take(one)
+        local clock = tonumber(date("%H", one.at * 3600))
+        heard.all, heard[clock] = heard.all + one.heard, (heard[clock] or 0) + one.heard
+        for id, more in pairs(one.places) do
+            places[id] = places[id] or { all = Sums() }
+            places[id][clock] = places[id][clock] or Sums()
+            for _, sums in ipairs({ places[id].all, places[id][clock] }) do
+                for what, value in pairs(more) do sums[what] = sums[what] + value end
+            end
+        end
+    end
+    for at, text in pairs(history.hours) do
+        if not days or at > hour.at - days * 24 then Take(Unpack(at, text)) end
+    end
+    Take(hour)
+
+    -- The numbers for some of these hours, from what was summed up in them.
+    local function Rates(sums, listened)
+        local enough = listened >= ENOUGH
+        return {
+            rides = sums.rides, mine = sums.mine, seconds = listened,
+            drivers = enough and sums.seconds / listened or nil,
+            perHour = PerHour(sums.rides, listened),
+            price = sums.rides > 0 and sums.silver * 100 / sums.rides or nil,
+            gold = enough and PerHour(sums.silver * 100, sums.seconds) or nil,
+        }
+    end
+    local rows, here = {}, PlaceKey(self.place or "")
+    for key, id in pairs(history.ids) do
+        local place = places[id]
+        if place then
+            local row = Rates(place.all, heard.all)
+            row.name, row.here, row.hours = history.names[id], key == here, {}
+            for clock = 0, 23 do
+                if heard[clock] then row.hours[clock] = Rates(place[clock] or Sums(), heard[clock]) end
+            end
+            rows[#rows + 1] = row
+        end
+    end
+    past[days or 0] = { minute = minute, rows = rows, heard = heard.all }
+    return rows, heard.all
+end
+
+addon:On("PLAYER_LOGOUT", function()
+    if hour then Pack() end
+    if not traffic then return end
+    traffic.guid, traffic.at = UnitGUID("player"), time()
+    addon.db.wuber.traffic = traffic
+end)
+
+--------------------------------------------------------------------------------
 -- The drivers here
 --------------------------------------------------------------------------------
 
@@ -439,6 +754,24 @@ local function ShareLimit(low)
     local step = low < 10000 and 1000 or 2500
     local from = math.ceil(low / step) * step
     return math.max(low, math.min(from + 10000, math.floor(from * 1.5)))
+end
+
+-- How your price stands against the other drivers here, open or busy: "alone";
+-- "cheapest", also with others at your price; "shared" when somebody asks less
+-- but you still share riders; "undercut" when you don't. nil in WUBER HOUR, as
+-- its price is a special one.
+local function Standing(rows, mine)
+    if not mine or mine.hour then return nil end
+    local price, order
+    for _, row in ipairs(rows) do
+        if not row.mine and STATE_ORDER[row.state] then
+            if row.hour then return "undercut" end
+            price, order = math.min(price or row.price, row.price), math.min(order or row.order, row.order)
+        end
+    end
+    if not price then return "alone" end
+    if mine.order > ShareLimit(order) then return "undercut" end
+    return mine.price > price and "shared" or "cheapest"
 end
 
 -- The order riders get drivers in. Those in WUBER HOUR go before the price is
@@ -537,9 +870,18 @@ function Wuber:Update()
         end
     end
 
+    if traffic then CountOwn() end
+    for _, row in ipairs(rows) do
+        local key = row.key or me
+        row.rides, row.seconds = RidesOf(key)
+        row.perHour = PerHour(row.rides, row.seconds)
+        row.channels = self.ChannelsOf and self:ChannelsOf(key) or {}
+    end
+
     self.rows, self.place, self.mine, self.lowest = rows, place, mine, lowest
     self.limit, self.sharing, self.ahead = limit, sharing, ahead
     self.waiting, self.elsewhere = waiting, elsewhere
+    self.standing = Standing(rows, mine)
     CheckUndercut()
     CheckRoaming()
     addon:Fire("WUBER")
@@ -807,10 +1149,15 @@ local function CheckAFK()
 end
 
 addon:Listen("LOGIN", function()
-    local sinceUpdate = 0
+    local sinceUpdate, kept = 0, addon.db.wuber.traffic
+    traffic = Reloaded(kept) and kept or { since = time(), drivers = {}, places = {} }
+    addon.db.wuber.traffic = nil
+    C_Timer.NewTicker(SLOT, Forget)
     C_Timer.NewTicker(1, function()
         if not Wuber:Available() then return end
         CheckAFK()
+        TurnHour()
+        CountHeard()
         sinceUpdate = sinceUpdate + 1
         if sinceUpdate >= UPDATE_EVERY then
             sinceUpdate = 0

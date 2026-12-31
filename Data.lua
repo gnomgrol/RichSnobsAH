@@ -77,20 +77,31 @@ local function Defaults()
                            -- { t, itemID, materials } (Disenchant.lua)
         wuber = { hidden = false, alert = true, afkAlert = true, asked = {}, extra = true, autoBusy = false,
             tally = { with = { seconds = 0, riders = 0 }, without = { seconds = 0, riders = 0 } },
+            standings = { alone = { seconds = 0, riders = 0 }, cheapest = { seconds = 0, riders = 0 },
+                shared = { seconds = 0, riders = 0 }, undercut = { seconds = 0, riders = 0 } },
+            history = { names = {}, ids = {}, hours = {} },
             from = {}, origin = { own = 0, extra = 0 }, left = {}, refused = {}, waits = { now = 0 } },
                            -- the panel at Wuber's window: hidden by its X, and whether its alerts
                            -- play, for being undercut and before AFK; asked[driver] = when you
                            -- last whispered them to go up; extra: whether you're kept in more of
                            -- Wuber's channels than its two, and tally: the seconds you were open
-                           -- and the riders who paid, with that and without; from[channel] = how
-                           -- many requests and rides came from there, origin = how many rides from
+                           -- and the riders who paid, with that and without; standings = the
+                           -- same by how your price stood against the others' (Standing in
+                           -- Wuber.lua); history = the rides of all drivers by hour and place,
+                           -- kept for good (Keep in Wuber.lua); from[channel] = how many
+                           -- requests and rides came from there, origin = how many rides from
                            -- Wuber's own channels and from extra ones; left[name] = true: chat
                            -- channels you left in the popup; refused[channel] = when it last
                            -- turned you away; waits = the seconds you were open before each of
                            -- the last riders who paid, now = since the last; autoBusy: whether
                            -- Wuber tells riders by itself that you're busy or have riders;
-                           -- busy = that you said so yourself, kept over a /reload only
+                           -- busy = that you said so yourself, kept over a /reload only;
+                           -- sent = what riders were told since you logged in, counted, and
+                           -- the last busy that shouldn't have gone out; traffic = the
+                           -- rides of all drivers, kept over a /reload only (Wuber.lua);
+                           -- onChannels = who was heard on which channel, likewise
                            -- (WuberChannels.lua);
+                           -- places = where you moved the window with all places;
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)

@@ -35,7 +35,7 @@
 
 local _, addon = ...
 local Wuber = addon.Wuber
-local Ask, Plain = Wuber.Ask, Wuber.Plain
+local Ask, Plain, Reloaded = Wuber.Ask, Wuber.Plain, Wuber.Reloaded
 
 local TRY_EVERY = 5    -- seconds between two tries to join a channel
 local TRY_AFTER = 300  -- the same for one channel
@@ -52,11 +52,11 @@ local SEND_EVERY = 3   -- seconds between two messages, as Wuber's own share the
 local THROTTLED = 60   -- seconds without one once the game refused one
 local STALE = 600      -- seconds until what your Wuber said is too old to repeat
 local ECHO = 30        -- seconds your own message has to come back in
-local RELOAD = 110     -- the longest a /reload takes
 local BREAK = 110      -- seconds closed after which opening counts as anew
 local ORIGIN = 1800    -- seconds a rider heard on a channel is taken to come from there
 local ASKED = 6        -- seconds a click in the list of chat channels has to work
 local HEARD = 600      -- seconds a player or a question heard on a channel counts there
+local LISTED = 660     -- seconds Wuber lists a driver it heard on a channel
 local SPOKEN = 300     -- seconds since your last message came back that count as speaking there
 local CALM = 5         -- seconds something new about you has to last before it is told
 local RENEW = 240      -- seconds a channel isn't told again what it knows, though Wuber's own is
@@ -66,6 +66,7 @@ local SHOWN = 12       -- channels the panel lists
 local MOST_LINES = 100 -- messages remembered of a channel, far more than Wuber lets a minute have
 local WAITS = 20       -- waits for a rider the next one is compared with
 local LEAST_WAITS = 5  -- fewer say nothing
+local MEANT = 30       -- seconds a message that says busy may be older than the end of its reason
 local RARE = 5 * 3600  -- a wait is unusual when chance brings one as long less often than that, in seconds open
 
 local STOP = "wuberstop" -- all meeting places count as one channel
@@ -99,10 +100,12 @@ local nextWord = 0
 local news
 local numbers = {}   -- [the number of a message sent from here] = when
 local speaking = false -- a message from here is being sent
-local requests = {}  -- [rider] = { id, at, key, extra }: their last request, and the channel it came from
+local requests = {}  -- [rider] = { id, at, key, extra, standing }: their last request, the channel it came from and Wuber.standing then
 local throttles = 0  -- how often the game had throttled Wuber at the last look
 local canBusy = false -- what riders are told of you can be changed
 local busy = false   -- you marked yourself as busy
+local wubers         -- your state as Wuber alone would tell it
+local reason, reasonAt -- why you were last to be told busy, and when that was still so
 local loadedAt, openAt, closedAt = GetTime(), nil, nil
 
 -- tries, tried (when it was last joined), last (the last try of any kind), full, wait (no try before that), players ([name] =
@@ -249,7 +252,7 @@ end
 -- guild rides and WUBER HOUR. Free seats, rides done and the like go along with
 -- the next message, as with Wuber.
 local COUNTS = { 1, 2, 5, 6, 7, 8, 12, 16, 17, 18, 19, 24, 31, 33 }
-local QUEUE, AHEAD = 13, 28 -- riders in line, and riders before the next one
+local STATE, QUEUE, AHEAD = 7, 13, 28 -- open or busy, riders in line, and riders before the next one
 
 -- What a message tells riders, in short: with only whether you have riders, as
 -- those get every free driver first then, however many it is; second, with how
@@ -357,6 +360,7 @@ end
 -- Riders in line are told only while there is none: with one free, a rider is
 -- in line for no longer than the second until your invite.
 local function Told(listing)
+    wubers = type(listing) == "table" and listing.state or nil
     if type(listing) ~= "table" or listing.state == "paused" then return listing end
     if not addon.db.wuber.autoBusy then
         if listing.state == "busy" and not Ask("Drive.LastRide") and not Ask("Drive.CrewParked") then
@@ -371,14 +375,41 @@ local function Told(listing)
     return listing
 end
 
--- Whether this was kept by this character through a /reload just now.
-local function Reloaded(kept) return kept and kept.guid == UnitGUID("player") and time() - kept.at < RELOAD end
+-- Why riders may be told now that you're busy, nil when they shouldn't be.
+local function WhyBusy()
+    return busy and "button" or Ask("Drive.LastRide") and "lastRide" or Ask("Drive.CrewParked") and "clickers"
+        or addon.db.wuber.autoBusy and "auto" or nil
+end
+
+local function NoteReason()
+    local why = WhyBusy()
+    if why then reason, reasonAt = why, GetTime() end
+end
+
+-- Counts what riders are really told, by the messages the game is given, on any
+-- way to them. So it also shows a busy that got past Told.
+local function CountSent(prefix, text, kind)
+    if prefix ~= _G.Wuber.PREFIX or type(text) ~= "string" or not text:find("^D~") then return end
+    local state, sent = select(STATE + 2, strsplit("~", text)), addon.db.wuber.sent
+    if state == "open" then
+        sent.open = sent.open + 1
+        if wubers == "busy" then sent.held = sent.held + 1 end
+    elseif state == "busy" then
+        NoteReason()
+        local why = reasonAt and GetTime() - reasonAt < MEANT and reason or "unwanted"
+        sent[why] = (sent[why] or 0) + 1
+        if why == "unwanted" then sent.last = { at = time(), kind = kind, text = text } end
+    end
+end
 
 local function InstallBusy()
     local drive = type(_G.Wuber) == "table" and _G.Wuber.Drive
     if canBusy or not addon.db or type(drive) ~= "table" or type(drive.NetBeacon) ~= "function" then return end
     canBusy = true
-    Replace(drive, "NetBeacon", function(...) return Told(raw.NetBeacon(...)) end)
+    Replace(drive, "NetBeacon", function(...)
+        NoteReason()
+        return Told(raw.NetBeacon(...))
+    end)
     -- No whisper offers a summon to people who ask in chat meanwhile, as during
     -- a ride. One who was just invited is still told why.
     if type(drive.CanReply) == "function" then
@@ -389,11 +420,21 @@ local function InstallBusy()
     end
     busy = Reloaded(addon.db.wuber.busy) and true or false
     addon.db.wuber.busy = nil
+    if not Reloaded(addon.db.wuber.sent) then
+        addon.db.wuber.sent = { guid = UnitGUID("player"), at = 0, open = 0, held = 0, unwanted = 0 }
+    end
+    hooksecurefunc(C_ChatInfo, "SendAddonMessage", CountSent)
 end
 
 -- Whether you're marked as busy by your own button; nil when that can't be done.
 function Wuber:Busy()
     if canBusy then return busy end
+end
+
+-- What riders were told since you logged in, in messages: open, held (of these,
+-- how often Wuber alone would have said busy), and busy by its reason.
+function Wuber:Sent()
+    if canBusy then return addon.db.wuber.sent end
 end
 
 local function TellBusy()
@@ -410,6 +451,43 @@ end
 function Wuber:SetAutoBusy(on)
     addon.db.wuber.autoBusy = on
     TellBusy()
+end
+
+-- Who was heard on which channel, and the riders' last requests, for the next
+-- /reload: { channels = { [channel] = { players, drivers } }, requests }, with
+-- time() for when.
+local function Heard()
+    local shift, now, out = time() - GetTime(), GetTime(), { channels = {}, requests = {} }
+    for key, data in pairs(channels) do
+        local saved = { players = {}, drivers = {} }
+        for _, list in ipairs({ "players", "drivers" }) do
+            for who, at in pairs(data[list]) do
+                if now - at <= ORIGIN then saved[list][who] = math.floor(at + shift) end
+            end
+        end
+        if next(saved.players) then out.channels[key] = saved end
+    end
+    for rider, request in pairs(requests) do
+        if now - request.at <= ORIGIN then
+            out.requests[rider] = { id = request.id, at = math.floor(request.at + shift), key = request.key,
+                extra = request.extra, standing = request.standing }
+        end
+    end
+    return out
+end
+
+local function HearAgain(kept)
+    local shift = GetTime() - time()
+    for key, saved in pairs(kept.channels) do
+        local data = Info(key)
+        for _, list in ipairs({ "players", "drivers" }) do
+            for who, at in pairs(saved[list]) do data[list][who] = at + shift end
+        end
+    end
+    for rider, request in pairs(kept.requests) do
+        request.at = request.at + shift
+        requests[rider] = request
+    end
 end
 
 local function Install()
@@ -524,6 +602,9 @@ local function Install()
         for _, name in ipairs(kept) do held[name:lower()] = name end
     end
     addon.db.wuber.held = nil
+    kept = addon.db.wuber.onChannels
+    if Reloaded(kept) then HearAgain(kept) end
+    addon.db.wuber.onChannels = nil
 end
 
 --------------------------------------------------------------------------------
@@ -813,7 +894,7 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, kind, sender, _, _, index, nam
         local id = text:match("^R~[^~]*~([^~]+)")
         if not id or requests[who] and requests[who].id == id then return end
         local key, extra = Origin(who, now)
-        requests[who] = { id = id, at = now, key = key, extra = extra }
+        requests[who] = { id = id, at = now, key = key, extra = extra, standing = Wuber.standing }
         if key then From(key).requests = From(key).requests + 1 end
         return
     end
@@ -858,6 +939,7 @@ local function Tally()
     local log = type(drive) == "table" and type(drive.log) == "table" and drive.log.rides
     local count = type(log) == "table" and #log or 0
     local tally, waits = addon.db.wuber.tally[Extra() and "with" or "without"], addon.db.wuber.waits
+    local standings = addon.db.wuber.standings
     local first, last = rides and rides + 1 or count + 1, count > 0 and tonumber(tostring(log[count]):match("^%d+")) or 0
     -- A log that is full loses its first line for every new one.
     if rides == count and last > (paidAt or last) then first = count end
@@ -868,6 +950,8 @@ local function Tally()
         -- When, copper, the rider and more.
         local rider = tostring(log[i]):match("^%d+,%d+,([^,]+)")
         local request = rider and requests[Ask("Key", rider) or ""]
+        local standing = standings[request and request.standing or Wuber.standing]
+        if standing then standing.riders = standing.riders + 1 end
         if request and request.key then
             From(request.key).rides = From(request.key).rides + 1
             local origin = addon.db.wuber.origin
@@ -879,6 +963,8 @@ local function Tally()
     local state = Wuber.mine and Wuber.mine.state
     if not busy and (state == "open" or state == "busy") then
         tally.seconds, waits.now = tally.seconds + 1, waits.now + 1
+        local standing = standings[Wuber.standing]
+        if standing then standing.seconds = standing.seconds + 1 end
     end
 end
 
@@ -943,6 +1029,23 @@ function Wuber:Channels()
             rides = from and from.rides or 0,
         }
     end
+    return out
+end
+
+-- The channels a driver was heard on in the last minutes, as words in Wuber's
+-- order. Only those you're in can be heard. All Stops are one.
+function Wuber:ChannelsOf(key)
+    local found, out, now = {}, {}, GetTime()
+    if not net then return out end
+    for name, data in pairs(channels) do
+        local at = key == Wuber.Me() and data.echoed or data.drivers[key]
+        if at and now - at < LISTED then
+            local place = name ~= STOP and net.channels.indexOf(name)
+            found[#found + 1] = { word = Wuber.ChannelWord(name) or "Stop", at = place or math.huge }
+        end
+    end
+    table.sort(found, function(a, b) return a.at < b.at end)
+    for i, channel in ipairs(found) do out[i] = channel.word end
     return out
 end
 
@@ -1085,6 +1188,13 @@ function Wuber:Rides(with)
     return tally.riders, tally.seconds
 end
 
+-- The same while your price stood like that against the others', see Standing in
+-- Wuber.lua. A rider counts to how it stood when they asked.
+function Wuber:RidesWhile(standing)
+    local tally = addon.db.wuber.standings[standing]
+    return tally.riders, tally.seconds
+end
+
 -- The seconds you've been open since the last rider who paid, how long it took on
 -- average between the last ones, how often chance alone brings a wait as long as
 -- this one, and whether that is so seldom that something else may be behind it.
@@ -1151,6 +1261,12 @@ addon:Listen("LOGIN", function()
 end)
 addon:On("PLAYER_LOGOUT", function()
     addon.db.wuber.busy = busy and { guid = UnitGUID("player"), at = time() } or nil
+    if canBusy then addon.db.wuber.sent.at = time() end
+    if net then
+        local heard = Heard()
+        heard.guid, heard.at = UnitGUID("player"), time()
+        addon.db.wuber.onChannels = heard
+    end
     if not next(held) then return end
     local kept = { guid = UnitGUID("player"), at = time() }
     for _, name in pairs(held) do kept[#kept + 1] = name end
