@@ -14,7 +14,8 @@
 -- hour, or all kept from the last days or ever, with each hour of the day
 -- colored by the column sorted by. Then come Wuber's channels
 -- (WuberChannels.lua), green where you speak, gold where you're only in, red
--- where you were turned away, with a white border during a try. The box beside
+-- where you were turned away, with a white border during a try. Their tooltips
+-- have the other drivers at your place who are on them, with prices. The box beside
 -- them has how many of the game's 20 channels are taken; a click on it lists
 -- them all, to leave some and make room. Then come the rides an hour with extra
 -- channels on and off. The button beside the alerts marks you as busy, which
@@ -363,6 +364,16 @@ local function OnChipEnter(chip)
         if data.tries > 0 then Line("Tries", tostring(data.tries)) end
     end
     if data.stuck then GameTooltip:AddLine("No retries this session", 0.7, 0.7, 0.7) end
+    local drivers = Wuber:DriversOn(data.word)
+    if #drivers > 0 then
+        GameTooltip:AddLine(" ")
+        for _, driver in ipairs(drivers) do
+            local r, g, b = unpack(driver.state == "open" and WHITE or GRAY)
+            GameTooltip:AddDoubleLine(driver.name, addon.Money(driver.price, true), r, g, b, r, g, b)
+        end
+    elseif data.state == "speaking" or data.state == "in" then
+        GameTooltip:AddLine("No other local drivers heard", 0.7, 0.7, 0.7)
+    end
     GameTooltip:Show()
 end
 

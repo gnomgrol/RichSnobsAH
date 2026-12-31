@@ -1033,7 +1033,8 @@ function Wuber:Channels()
 end
 
 -- The channels a driver was heard on in the last minutes, as words in Wuber's
--- order. Only those you're in can be heard. All Stops are one.
+-- order, and the one their own Wuber names as theirs, which it also does in a
+-- whisper and for a channel you aren't in. All Stops are one.
 function Wuber:ChannelsOf(key)
     local found, out, now = {}, {}, GetTime()
     if not net then return out end
@@ -1044,8 +1045,26 @@ function Wuber:ChannelsOf(key)
             found[#found + 1] = { word = Wuber.ChannelWord(name) or "Stop", at = place or math.huge }
         end
     end
+    local driver = key ~= Wuber.Me() and _G.Wuber.drivers[key]
+    local own = driver and not driver.told and tonumber(driver.speaksOn)
+    local word = own and Wuber.ChannelWord(net.channels.Name(own) or "")
+    for _, channel in ipairs(found) do
+        if channel.at == own then word = nil end
+    end
+    if word then found[#found + 1] = { word = word, at = own } end
     table.sort(found, function(a, b) return a.at < b.at end)
     for i, channel in ipairs(found) do out[i] = channel.word end
+    return out
+end
+
+-- The other drivers at your place on a channel, by its word, in the list's order.
+function Wuber:DriversOn(word)
+    local out = {}
+    for _, row in ipairs(self.rows or {}) do
+        for _, channel in ipairs(not row.mine and row.channels or {}) do
+            if channel == word then out[#out + 1] = row end
+        end
+    end
     return out
 end
 
