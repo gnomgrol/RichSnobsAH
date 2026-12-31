@@ -2,7 +2,8 @@
 -- the drivers at your place in the order riders get them, with the riders
 -- each has and what they ask; whether you share riders with the cheapest,
 -- when a price you lowered counts, which places not to go back to, how long
--- your last ride is ago, and the time until you're AFK. The big
+-- your last ride is ago (red when chance hardly explains so long a wait, the
+-- tooltip has more on that), and the time until you're AFK. The big
 -- button sets your price to the cheapest other driver's, up or down. A click
 -- on a driver opens a menu to take their price, or to whisper them to come up
 -- to yours. The row's tooltip has the rest of what their Wuber says. Under the
@@ -39,6 +40,8 @@ local CHIPS_IN_ROW = 6
 local CHIPS_TOP = 174 -- of the upper row, from the panel's bottom
 
 local CHAT_WIDTH, CHAT_ROW = 250, 20
+
+local OLD = 20 -- seconds a channel may take to tell riders something new
 
 local GOLD = { 1, 0.82, 0 }
 local WHITE = { 1, 1, 1 }
@@ -321,6 +324,7 @@ local function OnChipEnter(chip)
     GameTooltip:AddLine(data.trying and "Joining" or state[1], unpack(data.trying and WHITE or state[2]))
     if data.players > 0 then Line("Active players", tostring(data.players)) end
     if data.asks > 0 then Line("Riders looking", tostring(data.asks)) end
+    if data.old and data.old >= OLD then Line("Old status still shown", Clock(data.old)) end
     if data.requests > 0 then Line("Requests received", tostring(data.requests)) end
     if data.rides > 0 then Line("Rides done", tostring(data.rides)) end
     if data.tried and not data.trying and data.state ~= "speaking" and data.state ~= "in" then
@@ -475,6 +479,39 @@ local function OnExtraEnter(box)
     GameTooltip:Show()
 end
 
+-- Whether the wait for the next rider is a usual one.
+local function OnWaitEnter(frame)
+    local now, average, every, rare
+    if Wuber.Wait then now, average, every, rare = Wuber:Wait() end
+    if not now then return end
+    GameTooltip:SetOwner(frame, "ANCHOR_RIGHT")
+    GameTooltip:SetText("Waiting for riders")
+    Line("Open since the last ride", Clock(now))
+    if not average then
+        GameTooltip:AddLine("Compared once a few more riders paid", 0.7, 0.7, 0.7)
+    else
+        Line("Average between rides", Clock(average))
+        local r, g, b = unpack(rare and RED or WHITE)
+        GameTooltip:AddLine(rare and "Unusual: chance alone brings one as long less than once in 5 h"
+            or ("Normal: chance alone brings one as long about every %d min"):format(math.max(1, math.floor(every / 60 + 0.5))),
+            r, g, b, true)
+    end
+    local old = {}
+    for _, channel in ipairs(Wuber:Channels() or {}) do
+        if channel.old and channel.old >= OLD then old[#old + 1] = channel.word end
+    end
+    if #old > 0 then Line("Old status still shown", table.concat(old, ", ")) end
+    GameTooltip:Show()
+end
+
+local function UpdateWait()
+    local since, open = Wuber:SinceLastRide(), Wuber.mine and Wuber.mine.state ~= "closed"
+    local last = since and "Last ride: " .. addon.Age(since) .. " ago" or ""
+    if open and Wuber.Wait and select(4, Wuber:Wait()) then last = "|cffff4d4d" .. last .. "|r" end
+    panel.riders:SetText(("Riders with others: %d     %s"):format(Wuber.waiting, last))
+    if GameTooltip:IsOwned(panel.wait) then OnWaitEnter(panel.wait) end
+end
+
 -- Nothing of it shows while Wuber's channels can't be reached: right after an
 -- update that brought WuberChannels.lua, until the game restarts, and with a
 -- Wuber that has changed too much.
@@ -567,9 +604,7 @@ local function Refresh()
     panel.message:SetShown(others == 0)
     panel.message:SetText(("No other driver here\n%d at other places"):format(Wuber.elsewhere))
     panel.limit:SetText(Wuber.limit and ("Prices up to %s share riders evenly"):format(addon.Money(Wuber.limit, true)) or "")
-    local since = Wuber:SinceLastRide()
-    panel.riders:SetText(("Riders with others: %d%s"):format(Wuber.waiting,
-        since and "     Last ride: " .. addon.Age(since) .. " ago" or ""))
+    UpdateWait()
     panel.alert:SetChecked(addon.db.wuber.alert)
     panel.afkAlert:SetChecked(addon.db.wuber.afkAlert)
     UpdateMatch()
@@ -639,6 +674,13 @@ local function Create()
     panel.riders = UI.Text(panel)
     panel.riders:SetPoint("BOTTOMLEFT", 12, 198)
     panel.riders:SetPoint("RIGHT", -12, 0)
+    panel.wait = CreateFrame("Frame", nil, panel)
+    panel.wait:SetPoint("BOTTOMLEFT", 12, 196)
+    panel.wait:SetPoint("RIGHT", -12, 0)
+    panel.wait:SetHeight(16)
+    panel.wait:EnableMouse(true)
+    panel.wait:SetScript("OnEnter", OnWaitEnter)
+    panel.wait:SetScript("OnLeave", GameTooltip_Hide)
     panel.chips = {}
     panel.places = Box(2 * CHIP_HEIGHT + CHIP_GAP, "Button")
     panel.places:SetPoint("BOTTOMLEFT", 12 + CHIPS_IN_ROW * (CHIP_WIDTH + CHIP_GAP), CHIPS_TOP - CHIP_HEIGHT - CHIP_GAP)

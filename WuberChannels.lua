@@ -6,6 +6,12 @@
 -- channels go. A channel before Wuber's is given to it, which then moves there
 -- by itself.
 --
+-- The more drivers speak on its channel, the longer Wuber holds back what is
+-- new about you there, up to 9 minutes. The usual case is that you're free
+-- again: until riders hear it, they get every free driver before you. So the
+-- others don't wait for Wuber's channel. Each hears what is new at once while
+-- there is room on it, by the rule Wuber has for its own.
+--
 -- A channel that turned you away stays in the game's list, switched off, and
 -- takes one of the 20 places until you log out. Nothing gets it out: joining it
 -- where it stands and leaving it by its name or its number, every 45 seconds or
@@ -48,8 +54,15 @@ local ORIGIN = 1800    -- seconds a rider heard on a channel is taken to come fr
 local ASKED = 6        -- seconds a click in the list of chat channels has to work
 local HEARD = 600      -- seconds a player or a question heard on a channel counts there
 local SPOKEN = 300     -- seconds since your last message came back that count as speaking there
+local CALM = 5         -- seconds something new about you has to last before it is told
+local RENEW = 240      -- seconds a channel isn't told again what it knows, though Wuber's own is
+local REMIND = 480     -- seconds after which it is in any case: riders forget a driver after 11 minutes
 local LIVELY = 25      -- seconds since someone was heard that prove you're in
 local SHOWN = 12       -- channels the panel lists
+local MOST_LINES = 100 -- messages remembered of a channel, far more than Wuber lets a minute have
+local WAITS = 20       -- waits for a rider the next one is compared with
+local LEAST_WAITS = 5  -- fewer say nothing
+local RARE = 5 * 3600  -- a wait is unusual when chance brings one as long less often than that, in seconds open
 
 local STOP = "wuberstop" -- all meeting places count as one channel
 
@@ -75,8 +88,13 @@ local try            -- the join the game hasn't answered: key, name, at
 local lastTry = 0
 local channels = {}  -- [the same] = what is known of it, see Info
 local word           -- what your Wuber last said on its channel: text, closed, at
-local due = {}       -- [the same] = true: those that haven't heard it
+local due = {}       -- [the same] = true: those that get a message in any case
 local nextWord = 0
+-- What riders are to know of you now: gist, at (since when), sure (it is of this
+-- moment), and what HasRoom says of the channels.
+local news
+local numbers = {}   -- [the number of a message sent from here] = when
+local speaking = false -- a message from here is being sent
 local requests = {}  -- [rider] = { id, at, key, extra }: their last request, and the channel it came from
 local throttles = 0  -- how often the game had throttled Wuber at the last look
 local loadedAt, openAt, closedAt = GetTime(), nil, nil
@@ -84,9 +102,12 @@ local loadedAt, openAt, closedAt = GetTime(), nil, nil
 -- tries, tried (when it was last joined), last (the last try of any kind), full, wait (no try before that), players ([name] =
 -- when last heard), asks (the same of riders who asked), asked (the last one), unheard
 -- (since when your messages don't come back), spoke, copied (when last from
--- here, on a channel of Wuber's), echoed.
+-- here, on a channel of Wuber's), echoed, gist and all (what riders there know
+-- of you, see Gist), oldAt (since when that is over, while it is), word (the
+-- last of your Wuber's that is through with here), drivers ([name] = when last
+-- heard), lines (their messages of the last minute as { who, at }, and yours).
 local function Info(key)
-    channels[key] = channels[key] or { tries = 0, asks = {}, players = {} }
+    channels[key] = channels[key] or { tries = 0, asks = {}, players = {}, drivers = {}, lines = {} }
     return channels[key]
 end
 
@@ -213,6 +234,110 @@ local function LookDown(first)
     return ok and started
 end
 
+--------------------------------------------------------------------------------
+-- What riders hear of you
+--------------------------------------------------------------------------------
+
+-- The fields of a message of Wuber's that riders choose by: place, map, price,
+-- service, state, team, badge, listed, summoner, danger, passphrase, on call,
+-- guild rides and WUBER HOUR. Free seats, rides done and the like go along with
+-- the next message, as with Wuber.
+local COUNTS = { 1, 2, 5, 6, 7, 8, 12, 16, 17, 18, 19, 24, 31, 33 }
+local QUEUE, AHEAD = 13, 28 -- riders in line, and riders before the next one
+
+-- What a message tells riders, in short: with only whether you have riders, as
+-- those get every free driver first then, however many it is; second, with how
+-- many as well.
+local function Gist(text)
+    local fields, parts = { strsplit("~", text) }, {}
+    -- The kind and the protocol come first. A danger is told with the seconds
+    -- it has lasted, which don't count.
+    for i, field in ipairs(COUNTS) do parts[i] = (fields[field + 2] or ""):match("^[^:]*") end
+    local queue, ahead = tonumber(fields[QUEUE + 2]) or 0, tonumber(fields[AHEAD + 2]) or 0
+    parts[#parts + 1] = queue + ahead > 0 and "taken" or "free"
+    local gist = table.concat(parts, "~")
+    return gist, ("%s~%d~%d"):format(gist, queue, ahead)
+end
+
+-- What your Wuber would tell riders at this moment: false for nothing, nil when
+-- it can't be asked.
+local function Current()
+    if not net.beacons then return nil end
+    local ok, text = pcall(function()
+        local listing = net.beacons.beaconFor(nil)
+        return listing and _G.Wuber.Encode("D", net.beacons.beaconArgs(listing, "")) or false
+    end)
+    if ok then return text end
+end
+
+-- The same with a number of its own: riders pass over what is older than the
+-- last they heard, and your Wuber takes an unknown one for a namesake's.
+local function Numbered(text)
+    local now = GetTime()
+    for number, at in pairs(numbers) do
+        if now - at > ECHO then numbers[number] = nil end
+    end
+    local ok, numbered, _, number = pcall(net.order.text, { chan = "CHANNEL", kind = "D", text = text })
+    if not ok or type(numbered) ~= "string" or type(number) ~= "number" then return nil end
+    numbers[number] = now
+    return numbered
+end
+
+-- Whether something new may go to a channel yet: by Wuber's rule for its own,
+-- at once while few speak there, and the later the more do. It goes by the
+-- messages of the last minute, two of a player at most, and the drivers of the
+-- last half hour, you included. news.room holds the channels that may have it,
+-- news.look when to look at the others again, news.tries how often that was.
+local function HasRoom(key, now)
+    if news.room[key] then return true end
+    if now < (news.look[key] or 0) then return false end
+    local data, limits = Info(key), net.scale.K
+    local count, by, drivers = 0, {}, 1
+    for i = #data.lines, 1, -1 do
+        local line = data.lines[i]
+        if now - line.at >= limits.RATE_WINDOW then
+            table.remove(data.lines, i)
+        else
+            by[line.who] = (by[line.who] or 0) + 1
+            if by[line.who] <= limits.PER_SENDER then count = count + 1 end
+        end
+    end
+    for driver, at in pairs(data.drivers) do
+        if now - at > limits.DRIVERS_WINDOW then data.drivers[driver] = nil else drivers = drivers + 1 end
+    end
+    local tries = news.tries[key] or 0
+    local wait = net.scale.decide(count, true, math.random(), drivers, math.random(), tries)
+    news.room[key], news.tries[key], news.look[key] = wait <= 0, tries + 1, now + wait
+    return news.room[key]
+end
+
+-- [a module of Wuber's] = what is needed of it to tell riders something it
+-- hasn't said itself. Without them the channels get its words repeated.
+local TELLS = {
+    beacons = { "Net.Beacons", { "beaconFor", "beaconArgs", "OwnEcho" } },
+    transport = { "Net.Transport", {} },
+    scale = { "Net.ChannelScale", { "decide" } },
+}
+
+local function FindTells()
+    local found = {}
+    for key, needs in pairs(TELLS) do
+        local module = _G.Wuber.modules[needs[1]] and Ask("Mod", needs[1])
+        if type(module) ~= "table" then return end
+        for _, name in ipairs(needs[2]) do
+            if type(module[name]) ~= "function" then return end
+        end
+        found[key] = module
+    end
+    local order, limits = found.transport.ORDER, found.scale.K
+    if type(order) ~= "table" or type(order.text) ~= "function" or type(limits) ~= "table"
+        or type(_G.Wuber.Encode) ~= "function" then return end
+    for _, name in ipairs({ "RATE_WINDOW", "PER_SENDER", "DRIVERS_WINDOW" }) do
+        if type(limits[name]) ~= "number" then return end
+    end
+    return found.beacons, order, found.scale
+end
+
 local function Replace(module, name, fn)
     raw[name] = module[name]
     module[name] = fn
@@ -297,13 +422,31 @@ local function Install()
         end
     end
 
-    -- What Wuber says on its channel goes to the others as it is.
+    net.beacons, net.order, net.scale = FindTells()
+    -- Wuber takes your last words that came back for what the other drivers
+    -- know of you, and those go by its own channel.
+    if net.beacons then
+        Replace(net.beacons, "OwnEcho", function(fields)
+            if not numbers[type(fields) == "table" and tonumber(fields[26])] then return raw.OwnEcho(fields) end
+        end)
+    end
+
+    -- What Wuber says on its channel goes to the others. It speaks on the one
+    -- after its own as well at times.
     hooksecurefunc(C_ChatInfo, "SendAddonMessage", function(prefix, text, kind, target)
-        if prefix ~= _G.Wuber.PREFIX or kind ~= "CHANNEL" or type(text) ~= "string" then return end
+        if speaking or prefix ~= _G.Wuber.PREFIX or kind ~= "CHANNEL" or type(text) ~= "string" then return end
         local what = text:match("^([DX])~")
-        if not what or tonumber(target) ~= GetChannelName(_G.Wuber.CHANNEL) or word and word.text == text then return end
-        word = { text = text, closed = what == "X", at = GetTime() }
-        for key in pairs(held) do due[key] = not word.closed or Info(key).spoke ~= nil or nil end
+        local _, name = GetChannelName(tonumber(target) or 0)
+        name = Plain(name)
+        if not what or type(name) ~= "string" then return end
+        local key, data = name:lower(), Info(name:lower())
+        data.gist, data.all = nil, nil
+        if what == "D" then data.gist, data.all = Gist(text) end
+        if key == _G.Wuber.CHANNEL:lower() then
+            if not word or word.text ~= text then word = { text = text, closed = what == "X", at = GetTime() } end
+        else
+            data.spoke = what == "D" and GetTime() or nil
+        end
     end)
 
     -- Through a /reload the game keeps you in them.
@@ -386,7 +529,7 @@ local function Answer(kind)
     net.base.joinAnswered(name, kind ~= "in")
     if kind == "in" then
         held[key], due[key], leaving[key] = name, true, nil
-        data.full, data.unheard, data.spoke, data.echoed = nil, nil, nil, nil
+        data.full, data.unheard, data.spoke, data.echoed, data.gist, data.all = nil, nil, nil, nil, nil, nil
         return
     end
     Refused(key)
@@ -489,20 +632,52 @@ end
 
 local function LastOf(...) return (select(select("#", ...), ...)) end
 
--- Tells one more channel what your Wuber last said: first where a rider asked.
+-- Whether a channel gets a message now. gist and all: what riders are to know,
+-- nil once you closed, which only those hear that you spoke on.
+local function Wants(key, gist, all, now)
+    local data = Info(key)
+    if not gist then
+        due[key] = nil
+        return data.spoke ~= nil
+    end
+    if due[key] then return true end
+    if data.word ~= word then -- your Wuber has spoken since
+        if data.all ~= all or not news.sure or not data.spoke or now - data.spoke >= RENEW then return true end
+        data.word = word
+    end
+    if not news.sure then return false end
+    if data.spoke and now - data.spoke >= REMIND then return true end
+    return data.gist ~= gist and now - news.at >= CALM and HasRoom(key, now)
+end
+
+-- Tells one more channel what riders are to know of you, first where one asked.
 local function Speak(now)
     local count = _G.Wuber.net and _G.Wuber.net.chanThrottled or 0
     if count ~= throttles then throttles, nextWord = count, now + THROTTLED end
-    if not word or now < nextWord or now - word.at > STALE then return end
+    if not word then return end
+    local text, gist, all = word.text, nil, nil
+    if not word.closed then
+        local current = Current()
+        if current == false then return end -- you closed, which Wuber says next
+        text = current or text
+        gist, all = Gist(text)
+        if not news or news.gist ~= gist then news = { gist = gist, at = now, room = {}, look = {}, tries = {} } end
+        news.sure = current ~= nil
+        for _, data in pairs(channels) do
+            data.oldAt = data.gist and data.gist ~= gist and (data.oldAt or now) or nil
+        end
+    end
+    -- Wuber may have no room on its channel for longer than that, but what is
+    -- made here is of this moment.
+    if now < nextWord or now - word.at > STALE and not (gist and news.sure) then return end
     if C_ChatInfo.InChatMessagingLockdown and Plain(C_ChatInfo.InChatMessagingLockdown()) then return end
     local best, bestAt
-    for key in pairs(due) do
-        local name = held[key]
-        local wubers = name and IsWubers(key)
-        if not name or key == _G.Wuber.CHANNEL:lower() or wubers and not Extra() then
+    for key, name in pairs(held) do
+        local wubers = IsWubers(key)
+        if key == _G.Wuber.CHANNEL:lower() or wubers and not Extra() then
             due[key] = nil
         -- What comes back on a channel Wuber tests has to be Wuber's own.
-        elseif not wubers or not net.channels.doubting() and #net.channels.holds() == 0 then
+        elseif (not wubers or not net.channels.doubting() and #net.channels.holds() == 0) and Wants(key, gist, all, now) then
             local data = Info(key)
             local rank = (data.asked and now - data.asked < ECHO and 0 or 1000) + (net.channels.indexOf(name) or 0)
             if not best or rank < bestAt then best, bestAt = key, rank end
@@ -510,8 +685,20 @@ local function Speak(now)
     end
     local index = best and GetChannelName(held[best])
     if not index or index == 0 then return end
+    if gist and news.sure then
+        text = Numbered(text)
+        if not text then -- from now on Wuber's words are repeated
+            net.beacons = nil
+            return
+        end
+    end
     nextWord = now + SEND_EVERY
-    local result = LastOf(C_ChatInfo.SendAddonMessage(_G.Wuber.PREFIX, word.text, "CHANNEL", index))
+    speaking = true
+    local ok, result = pcall(function()
+        return LastOf(C_ChatInfo.SendAddonMessage(_G.Wuber.PREFIX, text, "CHANNEL", index))
+    end)
+    speaking = false
+    if not ok then error(result, 0) end
     if result == 3 or result == 8 or result == 11 then -- too many, or none taken now
         nextWord = now + (result == 11 and SEND_EVERY or THROTTLED)
         return
@@ -520,6 +707,7 @@ local function Speak(now)
     local data = Info(best)
     data.unheard = data.unheard or now
     data.spoke = not word.closed and now or nil
+    data.gist, data.all, data.word = gist, all, word
     data.copied = IsWubers(best) and now or nil
 end
 
@@ -565,11 +753,16 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, kind, sender, _, _, index, nam
     local key = name and name:lower() or ""
     if key:find("^" .. STOP) then key = STOP elseif not raw.isName(key) then return end
     local data = Info(key)
+    if text:find("^[DX]~") then
+        data.lines[#data.lines + 1] = { who = who, at = now }
+        if #data.lines > MOST_LINES then table.remove(data.lines, 1) end
+    end
     if who == Wuber.Me() then
         data.unheard, data.echoed = nil, now
         return
     end
     data.players[who], data.heard = now, now
+    if text:find("^D~") then data.drivers[who] = now end
     if text:find("^Q~") then
         local drivers = _G.Wuber.drivers
         if not (type(drivers) == "table" and drivers[who]) then data.asks[who] = now end
@@ -589,15 +782,20 @@ end
 -- Riders with and without extra channels
 --------------------------------------------------------------------------------
 
-local rides -- how many were in Wuber's log at the last look
+local rides, paidAt -- how many were in Wuber's log at the last look, and when the last was paid
 
 local function Tally()
     local drive = type(WuberDB) == "table" and WuberDB.drive
     local log = type(drive) == "table" and type(drive.log) == "table" and drive.log.rides
     local count = type(log) == "table" and #log or 0
-    local tally = addon.db.wuber.tally[Extra() and "with" or "without"]
-    for i = rides and rides + 1 or count + 1, count do
+    local tally, waits = addon.db.wuber.tally[Extra() and "with" or "without"], addon.db.wuber.waits
+    local first, last = rides and rides + 1 or count + 1, count > 0 and tonumber(tostring(log[count]):match("^%d+")) or 0
+    -- A log that is full loses its first line for every new one.
+    if rides == count and last > (paidAt or last) then first = count end
+    for i = first, count do
         tally.riders = tally.riders + 1
+        waits[#waits + 1], waits.now = waits.now, 0
+        if #waits > WAITS then table.remove(waits, 1) end
         -- When, copper, the rider and more.
         local rider = tostring(log[i]):match("^%d+,%d+,([^,]+)")
         local request = rider and requests[Ask("Key", rider) or ""]
@@ -608,9 +806,11 @@ local function Tally()
             origin.extra = origin.extra + (request.extra and 1 or 0)
         end
     end
-    rides = count
+    rides, paidAt = count, last
     local state = Wuber.mine and Wuber.mine.state
-    if state == "open" or state == "busy" then tally.seconds = tally.seconds + 1 end
+    if state == "open" or state == "busy" then
+        tally.seconds, waits.now = tally.seconds + 1, waits.now + 1
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -624,10 +824,17 @@ function Wuber.ChannelWord(name)
     return word:sub(1, 1):upper() .. word:sub(2) .. round
 end
 
+-- For how long riders on a channel have been going by something that is over, in
+-- seconds; nil when they don't.
+local function OldFor(key, now)
+    local since = Info(key).oldAt
+    return since and not (word and word.closed) and now - since or nil
+end
+
 -- The channels around the one you speak on: { name, word, state, stuck, trying,
--- tries, tried, players, asks, requests, rides }, state being "speaking", "in",
--- "full" or "out". A stuck one can't be tried again before you log in anew. Nil
--- when Wuber's channels can't be changed.
+-- tries, tried, old, players, asks, requests, rides }, state being "speaking",
+-- "in", "full" or "out", old see OldFor. A stuck one can't be tried again before
+-- you log in anew. Nil when Wuber's channels can't be changed.
 function Wuber:Channels()
     if not net then return nil end
     local here, now = net.channels.indexOf(_G.Wuber.CHANNEL) or 1, GetTime()
@@ -660,6 +867,7 @@ function Wuber:Channels()
             trying = try ~= nil and try.key == key,
             tries = data.tries,
             tried = data.last or refusedAt > 0 and now - (time() - refusedAt) or nil,
+            old = state == "speaking" and OldFor(key, now) or nil,
             players = players,
             asks = asks,
             requests = from and from.requests or 0,
@@ -806,6 +1014,22 @@ function Wuber:SetExtra(on) addon.db.wuber.extra = on end
 function Wuber:Rides(with)
     local tally = addon.db.wuber.tally[with and "with" or "without"]
     return tally.riders, tally.seconds
+end
+
+-- The seconds you've been open since the last rider who paid, how long it took on
+-- average between the last ones, how often chance alone brings a wait as long as
+-- this one, and whether that is so seldom that something else may be behind it.
+-- Only the first until enough riders came. Riders come independently of each
+-- other, so the waits are spread like those for the next raindrop.
+function Wuber:Wait()
+    if not net then return nil end
+    local waits, sum = addon.db.wuber.waits, 0
+    for _, wait in ipairs(waits) do sum = sum + wait end
+    if #waits < LEAST_WAITS or sum == 0 then return waits.now end
+    local average = sum / #waits
+    -- The average of a few waits isn't exact, which this makes up for.
+    local every = average * (1 + waits.now / sum) ^ #waits
+    return waits.now, average, every, every > RARE
 end
 
 -- The rides that came through extra channels, and all whose channel is known.
