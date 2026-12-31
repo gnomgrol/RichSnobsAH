@@ -1,0 +1,935 @@
+-- The pages in the right half of the summons window (UI/SummonsWindow.lua): the
+-- drivers at your place, those everywhere, the channels, all places by the hour, what
+-- you earned, what happened, and your texts and alerts. Each has a name, Create(frame)
+-- for the first time it shows, Draw() whenever something changed, and ticks when it
+-- counts seconds.
+
+local _, addon = ...
+local UI, Flat, Summons, Wuber = addon.UI, addon.Flat, addon.Summons, addon.Wuber
+local C = Flat.colors
+local Rate, Clock = Wuber.Rate, Wuber.Clock
+
+local WIDTH = 556
+local ROW = 28
+
+local Pages = {}
+Summons.Pages = Pages
+
+local TONES = {} -- [a color of Wuber.StateText] = ours
+for name, color in pairs(Wuber.TONES) do TONES[color] = C[name] end
+
+local Money = Flat.Money
+local function Same(a, b) return a:lower() == b:lower() end
+
+local function Page(name, ticks)
+    local page = { name = name, ticks = ticks }
+    Pages[#Pages + 1] = page
+    return page
+end
+
+-- The names over a list's columns: { text, right edge } or { text, left edge, true }.
+local function Heads(parent, top, columns)
+    for _, column in ipairs(columns) do
+        local head = Flat.Text(parent, 11, C.dim, column[3] and "LEFT" or "RIGHT")
+        head:SetText(column[1])
+        if column[3] then
+            head:SetPoint("TOPLEFT", column[2], -top)
+        else
+            head:SetPoint("TOPRIGHT", parent, "TOPLEFT", column[2], -top)
+        end
+    end
+end
+
+-- A text of a row that ends at x, or with left starts there and is so wide.
+local function Cell(row, x, width, left, size, bold)
+    local cell = Flat.Text(row, size or 12, nil, left and "LEFT" or "RIGHT", bold)
+    cell:SetWidth(width)
+    cell:SetPoint("LEFT", left and x or x - width, 0)
+    return cell
+end
+
+-- A number with its name under it.
+local function Tile(parent, i, of, top, name)
+    local gap = 8
+    local width = (WIDTH - (of - 1) * gap) / of
+    local tile = Flat.Card(parent)
+    tile:SetSize(width, 54)
+    tile:SetPoint("TOPLEFT", (i - 1) * (width + gap), -top)
+    tile.value = Flat.Text(tile, 16, nil, "LEFT", true)
+    tile.value:SetPoint("TOPLEFT", 12, -9)
+    tile.name = Flat.Text(tile, 11, C.soft)
+    tile.name:SetPoint("BOTTOMLEFT", 12, 9)
+    tile.name:SetText(name)
+    return tile
+end
+
+--------------------------------------------------------------------------------
+-- The drivers at your place
+--------------------------------------------------------------------------------
+
+local here = Page("Here", true)
+
+local function DriverTip(tip, row)
+    local data = row.data
+    tip:Title(data.name)
+    if data.order > data.price then
+        tip:Row("Ranks as", Money(data.order) .. (data.settles and " for " .. Clock(data.settles - GetTime()) or ""))
+    end
+    if data.was then tip:Row("Old price", ("%s, %s ago"):format(Money(data.was), addon.Age(GetTime() - data.changed))) end
+    if data.hour then tip:Row("WUBER HOUR", "Listed first") end
+    if data.seats then tip:Row("Free seats", tostring(data.seats)) end
+    if data.summon then tip:Row("Summon time", data.summon .. " s") end
+    if data.rides and data.seconds >= 60 then
+        tip:Row("Rides here", ("%d in %d min"):format(data.rides, math.floor(data.seconds / 60)))
+    end
+    if data.summons then tip:Row("Total rides", BreakUpLargeNumbers(data.summons)) end
+    if #data.channels > 0 then tip:Row("Channels", table.concat(data.channels, ", ")) end
+    if data.heard then tip:Row("Last heard", addon.Age(GetTime() - data.heard) .. " ago") end
+    if data.shares then tip:Line("Shares riders evenly", C.good) end
+end
+Summons.DriverTip = DriverTip
+
+-- A driver at your place: match them, ask them to go up, whisper.
+local function DriverMenu(row)
+    local data = row.data
+    if data.mine then return end
+    local mine, why = Wuber.mine, Wuber:AskBlock(data)
+    local differs = mine ~= nil and mine.price ~= data.price
+    Flat.Menu(row, {
+        { text = data.name },
+        { text = differs and ("%s to %s"):format(data.price < mine.price and "Lower" or "Raise", Money(data.price)) or "Same price",
+            off = not differs, click = function() Wuber:Match(data.price) end },
+        { text = why and "Ask to go up: " .. why or "Ask to go up", off = why ~= nil,
+            click = function() Wuber:AskUp(data.key) end },
+        { text = "Whisper", click = function() Summons.Tell(data.address) end },
+    })
+end
+Summons.DriverMenu = DriverMenu
+
+-- Two buttons that set your price: to the cheapest other driver's here, and to the
+-- highest that still shares riders with them.
+function Summons.PriceButtons(parent, width, height, kind)
+    local match = Flat.Button(parent, "", width, height, kind, function() Wuber:Match() end)
+    local share = Flat.Button(parent, "", width, height, kind, function()
+        Wuber:Update() -- theirs may have changed a moment ago
+        if Wuber.share then Wuber:Match(Wuber.share) end
+    end)
+    share:SetPoint("RIGHT", match, "LEFT", -6, 0)
+    Flat.Hover(match, function(tip) tip:Title("Cheapest other price") end)
+    Flat.Hover(share, function(tip) tip:Title("Highest shared price") end)
+    local function Set(button, word, price)
+        local mine = Wuber.mine
+        button:SetShown(price ~= nil and mine ~= nil)
+        if not price or not mine then return end
+        button:SetText(word .. " " .. Money(price))
+        button:Fit(width)
+        button:SetEnabled(price ~= mine.price and price >= Summons.LOWEST)
+    end
+    return match, function()
+        Set(match, "Match", Wuber.lowest and Wuber.lowest.price)
+        Set(share, "Max", Wuber.share)
+    end, share
+end
+
+local function MakeHere(row)
+    row.name = Cell(row, 10, 190, true, 12, true)
+    row.riders = Cell(row, 270, 64)
+    row.channel = Cell(row, 366, 90)
+    row.rate = Cell(row, 440, 60)
+    row.price = Cell(row, 536, 90, false, 12, true)
+    row:SetScript("OnClick", DriverMenu)
+    Flat.Hover(row, DriverTip)
+end
+
+local HERE_STATES = { busy = "Busy", paused = "Paused", closed = "Closed" }
+
+-- Your row is blue, and a price that shares riders is green.
+local function DrawHere(row, data)
+    local open = data.state == "open"
+    local color = data.mine and C.accent or open and C.text or C.dim
+    row.name:SetText(data.name)
+    row.name:SetTextColor(unpack(color))
+    row.riders:SetText(open and (data.riders > 0 and tostring(data.riders) or "-") or HERE_STATES[data.state] or "...")
+    row.riders:SetTextColor(unpack(open and C.text or C.dim))
+    local more = #data.channels - 1
+    row.channel:SetText((data.channels[1] or "?") .. (more > 0 and Flat.Paint(" +" .. more, C.dim) or ""))
+    row.channel:SetTextColor(unpack(open and C.soft or C.dim))
+    row.rate:SetText(Rate(data.perHour))
+    row.rate:SetTextColor(unpack(data.perHour and open and C.text or C.dim))
+    row.price:SetText(Money(data.price))
+    row.price:SetTextColor(unpack(data.shares and C.good or open and C.text or C.dim))
+end
+
+local function StandingsTip(tip)
+    tip:Title("Your rides/h")
+    for _, standing in ipairs(Wuber.STANDINGS) do
+        local rides, seconds = Wuber:RidesWhile(standing[1])
+        tip:Row(standing[2], seconds < 600 and "?" or Rate(rides * 3600 / seconds))
+    end
+end
+
+local function WaitTip(tip)
+    local now, average, _, rare = Wuber:Wait()
+    tip:Title("Wait time")
+    if not now then return end
+    tip:Row("Open since last ride", Clock(now))
+    if average then tip:Row("Average", Clock(average)) end
+    if rare then tip:Line("Unusually long", C.bad) end
+end
+
+function here:Create(frame)
+    self.title = Flat.Text(frame, 18, nil, "LEFT", true)
+    self.title:SetPoint("TOPLEFT", 0, -2)
+    self.state = Flat.Text(frame, 12)
+    self.state:SetPoint("TOPLEFT", 0, -28)
+    self.notice = Flat.Text(frame, 12, C.warn)
+    self.notice:SetPoint("TOPLEFT", 0, -46)
+    self.match, self.DrawPrices, self.share = Summons.PriceButtons(frame, 118, 34, "primary")
+    self.match:SetPoint("TOPRIGHT", 0, -4)
+    self.title:SetPoint("RIGHT", self.share, "LEFT", -10, 0)
+    self.tiles = {}
+    for i, name in ipairs({ "Rides/h here", "Your share", "Shared up to", "Last ride" }) do
+        self.tiles[i] = Tile(frame, i, 4, 70, name)
+    end
+    Flat.Hover(self.tiles[2], StandingsTip)
+    Flat.Hover(self.tiles[4], WaitTip)
+    Heads(frame, 138, { { "Driver", 10, true }, { "Riders", 270 }, { "Channel", 366 }, { "Rides/h", 440 }, { "Price", 536 } })
+    self.list = Flat.List(frame, ROW, MakeHere, DrawHere)
+    self.list:SetPoint("TOPLEFT", 0, -156)
+    self.list:SetPoint("BOTTOMRIGHT")
+end
+
+function here:Draw()
+    self.title:SetText(Wuber.place and Wuber.place ~= "" and Wuber.place or Summons:Place())
+    local text, color = Wuber.StateText()
+    self.state:SetText(text)
+    self.state:SetTextColor(unpack(TONES[color] or C.text))
+    local mine = Wuber.mine
+    local settles = mine and mine.state ~= "closed" and mine.settles
+    self.notice:SetText(settles and "New price live in " .. Clock(settles - GetTime()) or "")
+
+    self.DrawPrices()
+
+    local perHour, yours, rides = Wuber:RidesHere()
+    self.tiles[1].value:SetText(Rate(perHour))
+    self.tiles[2].value:SetText(perHour and rides > 0 and ("%d%%"):format(math.floor(yours / rides * 100 + 0.5)) or "-")
+    self.tiles[3].value:SetText(Wuber.share and Money(Wuber.share) or "-")
+    local since = Wuber:SinceLastRide()
+    self.tiles[4].value:SetText(since and addon.Age(since) or "-")
+    self.tiles[4].value:SetTextColor(unpack(Summons:IsOpen() and select(4, Wuber:Wait()) and C.bad or C.text))
+    self.list:SetData(Wuber.rows, "No drivers here")
+end
+
+--------------------------------------------------------------------------------
+-- The drivers everywhere
+--------------------------------------------------------------------------------
+
+local everywhere = Page("Drivers", true)
+local ORDERS = { "Place", "Price", "Drivers" }
+
+local PORT = { asked = "Asked", taken = "Accepted", queued = "In line", invited = "Invited", casting = "Summoning",
+    portal = "Summon sent", here = "Arrived" }
+
+-- What there is to say of a driver who isn't simply free.
+local function Riding(driver)
+    if driver.state ~= "open" then return driver.state == "busy" and "Busy" or "Paused" end
+    return driver.riders > 0 and ("%d in line"):format(driver.riders) or "Open"
+end
+
+local function OnDriverClick(row)
+    local driver = row.data.driver
+    if not driver then return Summons.Map:Open(row.data.place, row.data) end
+    local wait = Summons:PortWait(driver)
+    Flat.Menu(row, {
+        { text = driver.name },
+        { text = "Book", off = not row.data.free, click = function() Summons:Book(driver) end },
+        { text = wait > 0 and ("Ask by whisper (%d s)"):format(wait) or "Ask by whisper", off = wait > 0 or InCombatLockdown(),
+            click = function() Summons:WhisperPort(driver) end },
+        { text = "Whisper", click = function() Summons.Tell(driver.address) end },
+    })
+end
+
+local function DriverTip(tip, row)
+    local driver = row.data.driver
+    if not driver then return end
+    tip:Title(driver.name)
+    tip:Row("Price", Money(driver.price))
+    tip:Row("Status", Riding(driver))
+    if driver.channel then tip:Row("Channel", driver.channel) end
+    if driver.heard then tip:Row("Last heard", addon.Age(GetTime() - driver.heard) .. " ago") end
+    if not row.data.here and IsInGroup() then tip:Line("Requires no group", C.warn) end
+end
+
+local function MakeDriver(row)
+    row.card = Flat.Shape(row, "round5", C.card)
+    row.card:SetPoint("TOPLEFT", 0, -2)
+    row.card:SetPoint("BOTTOMRIGHT", 0, 2)
+    row.name = Cell(row, 10, 210, true)
+    row.state = Cell(row, 230, 90, true, 11)
+    row.channel = Cell(row, 366, 60, false, 11)
+    row.price = Cell(row, 456, 86, false, 12, true)
+    row.book = Flat.Button(row, "Book", 60, 22, "soft", function() Summons:Book(row.data.driver) end)
+    row.book:SetPoint("RIGHT", -4, 0)
+    row.map = Flat.IconButton(row, "pin", 22, function() Summons.Map:Open(row.data.place, row.data) end, "Show on map")
+    row.map:SetPoint("RIGHT", -4, 0)
+    row:SetScript("OnClick", OnDriverClick)
+    Flat.Hover(row, DriverTip)
+end
+
+local function DrawDriver(row, data)
+    local driver = data.driver
+    row.card:SetShown(not driver)
+    row.book:SetShown(driver ~= nil and not data.here)
+    row.map:SetShown(not driver and data.map ~= nil)
+    row.name:SetPoint("LEFT", driver and 22 or 10, 0)
+    if not driver then
+        row.name:SetText(data.place)
+        row.name:SetTextColor(unpack(data.here and C.accent or C.text))
+        row.state:SetText(data.count == 0 and "No drivers" or data.count == 1 and "1 driver" or data.count .. " drivers")
+        row.state:SetTextColor(unpack(C.soft))
+        row.channel:SetText("")
+        row.price:SetText(data.wanted and Flat.Paint(("%d waiting"):format(data.wanted.count), C.warn)
+            or data.low and Flat.Paint("from ", C.dim) .. Money(data.low) or "")
+        row.price:SetTextColor(unpack(C.text))
+        return
+    end
+    local open = driver.state == "open"
+    row.name:SetText(driver.name)
+    row.name:SetTextColor(unpack(open and C.text or C.dim))
+    row.state:SetText(Riding(driver))
+    row.state:SetTextColor(unpack(open and driver.riders == 0 and C.good or C.dim))
+    row.channel:SetText(driver.channel or "")
+    row.channel:SetTextColor(unpack(C.dim))
+    row.price:SetText(Money(driver.price))
+    row.price:SetTextColor(unpack(open and C.text or C.dim))
+    row.book:SetEnabled(data.free)
+end
+
+-- The places with what the map needs as well: { place, here, drivers, count, low,
+-- wanted, map, x, y }, wanted being the riders who wait for a driver there.
+local NEAR = 0.04 -- of a map's width: drivers this close stand at the same spot
+local spots = {}  -- [place in lower case] = { map, x, y }
+
+-- Where a place is. Every driver sends where they stand, so it is where the most of
+-- them do, and it stays there until twice as many stand somewhere else.
+local function Spot(place)
+    local function Count(map, x, y)
+        local count = 0
+        for _, driver in ipairs(place.drivers) do
+            if driver.map == map and driver.x and driver.y and math.abs(driver.x - x) < NEAR and math.abs(driver.y - y) < NEAR then
+                count = count + 1
+            end
+        end
+        return count
+    end
+    local key, best, most = place.place:lower(), nil, 0
+    for _, driver in ipairs(place.drivers) do
+        if driver.map and driver.x and driver.y and (driver.x > 0 or driver.y > 0) then
+            local count = Count(driver.map, driver.x, driver.y)
+            if count > most or count == most and driver.key < best.key then best, most = driver, count end
+        end
+    end
+    local was = spots[key]
+    if best and (not was or Count(was.map, was.x, was.y) * 2 <= most) then
+        spots[key] = { map = best.map, x = best.x, y = best.y }
+    end
+    was = best and spots[key]
+    if was then place.map, place.x, place.y = was.map, was.x, was.y end
+end
+
+function Summons:Everywhere()
+    local out, by = {}, {}
+    local function At(place)
+        local key = place:lower()
+        if not by[key] then
+            by[key] = { place = place, here = Same(place, self:Place()), drivers = {}, count = 0 }
+            out[#out + 1] = by[key]
+        end
+        return by[key]
+    end
+    for _, driver in ipairs(self:Drivers(true)) do
+        local at = At(driver.place)
+        at.drivers[#at.drivers + 1], at.count = driver, at.count + 1
+        if driver.state == "open" then at.low = math.min(at.low or driver.price, driver.price) end
+    end
+    for _, place in ipairs(out) do Spot(place) end
+    for _, wish in pairs(self.Wuber:Wishes()) do At(wish.place).wanted = wish end
+    return out
+end
+
+local function Before(order)
+    return function(a, b)
+        if a.here ~= b.here then return a.here end
+        if order == 2 and a.low ~= b.low then return (a.low or math.huge) < (b.low or math.huge) end
+        if order == 3 and a.count ~= b.count then return a.count > b.count end
+        return a.place < b.place
+    end
+end
+
+function everywhere:Create(frame)
+    self.search = Flat.Input(frame, 190, 28, function(text)
+        self.find = strtrim(text):lower()
+        Summons.Draw()
+    end, true)
+    self.search:SetPoint("TOPLEFT")
+    self.search:SetTextInsets(28, 10, 0, 0)
+    self.search.hint:SetPoint("LEFT", 28, 0)
+    self.search.hint:SetText("Place or driver")
+    local icon = Flat.Icon(self.search, "search", 14, C.dim)
+    icon:SetPoint("LEFT", 9, 0)
+    self.order = Flat.Choice(frame, ORDERS, function(index)
+        addon.db.summons.order = index
+        Summons.Draw()
+    end)
+    self.order:SetPoint("LEFT", self.search, "RIGHT", 10, 0)
+    self.order:Mark(addon.db.summons.order or 1)
+    self.pins = Flat.Switch(frame, "Map pins", function(on)
+        addon.db.summons.noPins = not on
+        Summons.Map:Refresh()
+    end)
+    self.pins:SetPoint("TOPRIGHT", -62, -5)
+    self.port = Flat.Card(frame)
+    Flat.Shape(self.port, "ring8", C.accent, 0.6, "BORDER"):SetAllPoints()
+    self.port:SetPoint("TOPLEFT", 0, -38)
+    self.port:SetPoint("RIGHT")
+    self.port:SetHeight(36)
+    self.port.text = Flat.Text(self.port, 12)
+    self.port.text:SetPoint("LEFT", 12, 0)
+    self.port.cancel = Flat.Button(self.port, "Cancel", 66, 24, "soft", function() Summons:Unbook() end)
+    self.port.cancel:SetPoint("RIGHT", -6, 0)
+    self.port.whisper = Flat.Button(self.port, "Whisper", 72, 24, "primary", function()
+        Summons:WhisperPort(self.port.data)
+        Summons.Draw()
+    end)
+    self.port.whisper:SetPoint("RIGHT", -6, 0)
+    self.list = Flat.List(frame, ROW, MakeDriver, DrawDriver)
+    self.list:SetPoint("BOTTOMRIGHT")
+end
+
+function everywhere:Draw()
+    local port, find = Summons:Port(), self.find or ""
+    self.pins:SetOn(not addon.db.summons.noPins)
+    self.port:SetShown(port ~= nil)
+    self.list:SetPoint("TOPLEFT", 0, port and -82 or -38)
+    if port then
+        self.port.data = port
+        local state = port.over and (port.note or "Over") or PORT[port.state] .. (port.note and ", " .. port.note:lower() or "")
+        self.port.text:SetText(("%s  ·  %s  ·  %s  ·  %s"):format(port.name, port.place, Money(port.price),
+            Flat.Paint(state, port.over and port.note ~= "Done" and C.bad or C.good)))
+        self.port.cancel:SetShown(not port.over)
+        self.port.whisper:SetShown(port.over == true and port.note == "No answer" and Summons:PortWait(port) == 0)
+    end
+    local places, rows = Summons:Everywhere(), {}
+    table.sort(places, Before(addon.db.summons.order or 1))
+    local alone = not IsInGroup() and not (port and not port.over)
+    for _, place in ipairs(places) do
+        local whole, found = place.place:lower():find(find, 1, true) ~= nil, {}
+        for _, driver in ipairs(place.drivers) do
+            if whole or driver.name:lower():find(find, 1, true) then
+                found[#found + 1] = { driver = driver, here = place.here, free = alone and not place.here and driver.state ~= "paused" }
+            end
+        end
+        if whole or #found > 0 then
+            rows[#rows + 1] = place
+            for _, row in ipairs(found) do rows[#rows + 1] = row end
+        end
+    end
+    self.list:SetData(rows, find ~= "" and "Nothing found" or "No drivers yet")
+end
+
+--------------------------------------------------------------------------------
+-- The channels
+--------------------------------------------------------------------------------
+
+local channels = Page("Channels", true)
+local CHANNEL_STATES = { speaking = { "Advertising", C.good }, ["in"] = { "Joined", C.accent }, full = { "Full", C.bad },
+    out = { "Not joined", C.dim } }
+
+local function ChannelTip(tip, card)
+    local data = card.data
+    tip:Title(data.word)
+    if data.echoed then tip:Row("Your offer seen", Clock(data.echoed) .. " ago", C.good) end
+    if data.players > 0 then tip:Row("Active players", tostring(data.players)) end
+    if data.asks > 0 then tip:Row("Riders looking", tostring(data.asks)) end
+    if data.requests > 0 then tip:Row("Requests", tostring(data.requests)) end
+    if data.rides > 0 then tip:Row("Rides done", tostring(data.rides)) end
+    if data.tried and data.state ~= "speaking" and data.state ~= "in" then
+        tip:Row("Last try", addon.Age(GetTime() - data.tried) .. " ago")
+    end
+    for _, driver in ipairs(Wuber:DriversOn(data.word)) do
+        tip:Row(driver.name, Money(driver.price), driver.state == "open" and C.text or C.dim, C.lit)
+    end
+end
+Summons.ChannelTip = ChannelTip
+
+local function ChannelCard(page, i)
+    local card = page.cards[i]
+    if not card then
+        local column, row = (i - 1) % 4, math.floor((i - 1) / 4)
+        card = Flat.Card(page.frame)
+        card:SetSize(133, 62)
+        card:SetPoint("TOPLEFT", column * 141, -row * 70)
+        card.dot = Flat.Icon(card, "dot", 8)
+        card.dot:SetPoint("TOPLEFT", 10, -14)
+        card.word = Flat.Text(card, 12, nil, "LEFT", true)
+        card.word:SetPoint("LEFT", card.dot, "RIGHT", 5, 0)
+        card.state = Flat.Text(card, 11, nil, "RIGHT")
+        card.state:SetPoint("TOPRIGHT", -8, -12)
+        card.players = Flat.Text(card, 11, C.soft)
+        card.players:SetPoint("BOTTOMLEFT", 10, 11)
+        card.price = Flat.Text(card, 11, nil, "RIGHT")
+        card.price:SetPoint("BOTTOMRIGHT", -8, 11)
+        Flat.Hover(card, ChannelTip)
+        page.cards[i] = card
+    end
+    return card
+end
+
+local function MakeChat(row)
+    row.index = Cell(row, 26, 18, false, 11)
+    row.index:SetTextColor(unpack(C.dim))
+    row.name = Cell(row, 38, 340, true)
+    row.state = Cell(row, 536, 80, false, 11)
+    row.button = Flat.Button(row, "", 70, 20, "soft", function()
+        if row.data.away then Wuber:RejoinChannel(row.data) else Wuber:LeaveChannel(row.data) end
+        Summons.Draw()
+    end)
+    row.button:SetPoint("RIGHT", -4, 0)
+    Flat.Hover(row.button, function(tip)
+        local can, why = Wuber:CanLeaveChannels()
+        if row.data.away or can then return end
+        tip:Line(why == "combat" and "Unavailable in combat" or "Unavailable in instances")
+    end)
+end
+
+local function DrawChat(row, data)
+    row.index:SetText(not data.off and data.index and tostring(data.index) or "")
+    row.name:SetText(data.label)
+    row.name:SetTextColor(unpack((data.away or data.off) and C.dim or C.text))
+    row.state:SetText(data.full and "Full" or "")
+    row.state:SetTextColor(unpack(C.bad))
+    row.button:SetShown(not data.full)
+    row.button:SetText(data.away and (data.busy and "Joining" or "Join") or data.busy and "Leaving" or "Leave")
+    row.button:SetEnabled(not data.busy and (data.away or Wuber:CanLeaveChannels() and not data.stuck) or false)
+end
+
+function channels:Create(frame)
+    self.frame, self.cards = frame, {}
+    local head = Flat.Text(frame, 12, C.soft, "LEFT", true)
+    head:SetPoint("TOPLEFT", 0, -222)
+    head:SetText("Chat channels")
+    self.count = Flat.Text(frame, 12, C.dim)
+    self.count:SetPoint("LEFT", head, "RIGHT", 6, 0)
+    self.list = Flat.List(frame, 26, MakeChat, DrawChat)
+    self.list:SetPoint("TOPLEFT", 0, -244)
+    self.list:SetPoint("BOTTOMRIGHT")
+end
+
+function channels:Draw()
+    local known = Wuber:Channels() or {}
+    for i, data in ipairs(known) do
+        local card, state = ChannelCard(self, i), CHANNEL_STATES[data.state]
+        card.data = data
+        card.word:SetText(data.word)
+        card.word:SetTextColor(unpack((data.state == "speaking" or data.state == "in") and C.text or C.dim))
+        Flat.Tint(card.dot, data.trying and C.warn or state[2])
+        card.state:SetText(data.trying and "Joining" or data.state == "speaking"
+            and (data.echoed and "Live " .. Clock(data.echoed) or "Sending") or state[1])
+        card.state:SetTextColor(unpack(data.trying and C.warn or data.state == "speaking" and not data.echoed and C.warn or state[2]))
+        card.players:SetText(data.players > 0 and ("%d active"):format(data.players) or "")
+        local low
+        for _, driver in ipairs(Wuber:DriversOn(data.word)) do
+            if driver.state == "open" then low = math.min(low or driver.price, driver.price) end
+        end
+        card.price:SetText(low and Money(low) or "")
+    end
+    for i, card in ipairs(self.cards) do card:SetShown(known[i] ~= nil) end
+    local rows = {}
+    for _, channel in ipairs(Wuber:ChatChannels()) do
+        if channel.kind == "chat" then rows[#rows + 1] = channel end
+    end
+    self.count:SetText(("%d/%d"):format(Wuber:ChannelCount()))
+    self.list:SetData(rows, "None")
+end
+
+--------------------------------------------------------------------------------
+-- All places by the hour
+--------------------------------------------------------------------------------
+
+local places = Page("Places")
+local PERIODS = { { "Last hour" }, { "7 days", 7 }, { "All" } } -- the second: days, for Wuber:Past
+local VIEW = Wuber.PLACE_VIEW -- its colors and how the numbers are written
+local HOURS_LEFT, HOUR, NAME = 338, 9, 138
+-- The head, what it sorts by, its right edge, or the left one for the names.
+local COLUMNS = { { "Place", "name", 10, true }, { "Drivers", "drivers", 176 }, { "Rides/h", "perHour", 226 },
+    { "Price", "price", 280 }, { "Gold/h", "gold", 330 } }
+
+local function Short(copper) return copper and Money(math.floor(copper / 100 + 0.5) * 100) or "-" end
+local function Whole(copper) return copper and math.floor(copper / 10000 + 0.5) .. "g" or "?" end
+
+local function PlaceTip(tip, row)
+    local data = row.data
+    -- Over an hour's cell the numbers are of that hour.
+    local x = GetCursorPosition() / row:GetEffectiveScale() - row:GetLeft() - HOURS_LEFT
+    local clock = math.floor(x / HOUR)
+    local hour = data.hours and x >= 0 and clock < 24 and (data.hours[clock] or false)
+    tip:Title(hour ~= nil and ("%s, %d:00"):format(data.name, clock) or data.name)
+    if hour == false then return tip:Line("No data") end
+    local from = hour or data
+    if from.seconds then tip:Row("Rides", ("%d in %s"):format(from.rides, VIEW.Listened(from.seconds))) end
+    if from.mine and from.mine > 0 then tip:Row("Your rides", tostring(from.mine)) end
+    tip:Row("Rides/h", Rate(from.perHour))
+    if from.drivers then tip:Row("Drivers", data.hours and Rate(from.drivers) or tostring(from.drivers)) end
+    if from.price then tip:Row("Price", Money(math.floor(from.price / 100 + 0.5) * 100)) end
+    if from.gold then tip:Row("Gold/h per driver", Whole(from.gold)) end
+    if data.wanted and data.wanted > 0 then tip:Row("Riders waiting", tostring(data.wanted), C.warn) end
+end
+
+local function MakePlace(row)
+    row.cells, row.hours = {}, {}
+    for i, column in ipairs(COLUMNS) do
+        row.cells[i] = column[4] and Cell(row, column[3], NAME, true) or Cell(row, column[3], 50)
+    end
+    for hour = 0, 23 do
+        local cell = Flat.Shape(row, nil, C.white, 0.04, "ARTWORK")
+        cell:SetSize(HOUR - 1, ROW - 6)
+        cell:SetPoint("LEFT", HOURS_LEFT + hour * HOUR, 0)
+        row.hours[hour] = cell
+    end
+    row.bar = Flat.Shape(row, "round5", C.accent, 1, "ARTWORK")
+    row.bar:SetHeight(10)
+    row.bar:SetPoint("LEFT", HOURS_LEFT, 0)
+    Flat.Hover(row, PlaceTip)
+    -- From one hour to the next.
+    row:SetScript("OnUpdate", function(self)
+        local x = GetCursorPosition()
+        if self.over:IsShown() and x ~= self.x then
+            self.x = x
+            Flat.RefreshTip()
+        end
+    end)
+end
+
+local function DrawPlace(row, data)
+    local texts = { data.name, data.hours and Rate(data.drivers) or tostring(data.drivers), Rate(data.perHour),
+        Short(data.price), Whole(data.gold) }
+    for i, cell in ipairs(row.cells) do
+        cell:SetText(texts[i])
+        cell:SetTextColor(unpack(data.here and C.accent or (texts[i] == "?" or texts[i] == "-") and C.dim or C.text))
+    end
+    -- The last hour has no hours to show: a bar as long as the number sorted by.
+    local long = not data.hours and data[places.colored]
+    row.bar:SetShown(long ~= nil and long ~= false and long > 0)
+    row.bar:SetWidth(math.max(10, (long or 0) / places.most * 24 * HOUR))
+    for hour = 0, 23 do
+        local cell, one = row.hours[hour], data.hours and data.hours[hour]
+        local value = one and one[places.colored]
+        cell:SetShown(data.hours ~= nil)
+        if value then
+            local shade = math.min(#VIEW.SHADES, 1 + math.floor(value / places.most * (#VIEW.SHADES - 1) + 0.5))
+            cell:SetColorTexture(unpack(VIEW.SHADES[shade]))
+        else
+            cell:SetColorTexture(1, 1, 1, 0.04)
+        end
+    end
+end
+
+function places:Create(frame)
+    self.sort, self.period = "perHour", 1
+    self.choice = Flat.Choice(frame, { "Last hour", "7 days", "All" }, function(index)
+        self.period = index
+        Summons.Draw()
+    end)
+    self.choice:SetPoint("TOPLEFT")
+    self.choice:Mark(1)
+    self.heads = {}
+    for i, column in ipairs(COLUMNS) do
+        local head = CreateFrame("Button", nil, frame)
+        head:SetSize(column[4] and 124 or 46, 16)
+        head:SetPoint("TOPLEFT", column[4] and column[3] or column[3] - 46, -38)
+        head.text = Flat.Text(head, 11, nil, column[4] and "LEFT" or "RIGHT")
+        head.text:SetAllPoints()
+        head.text:SetText(column[1])
+        head:SetScript("OnClick", function()
+            self.sort = column[2]
+            Summons.Draw()
+        end)
+        self.heads[i] = head
+    end
+    self.clock = CreateFrame("Frame", nil, frame)
+    self.clock:SetSize(24 * HOUR, 16)
+    self.clock:SetPoint("TOPLEFT", HOURS_LEFT, -38)
+    for hour = 0, 21, 3 do
+        local text = Flat.Text(self.clock, 10, C.dim)
+        text:SetPoint("LEFT", hour * HOUR, 0)
+        text:SetText(tostring(hour))
+    end
+    -- What the colors mean.
+    self.scale = CreateFrame("Frame", nil, frame)
+    self.scale:SetSize(#VIEW.SHADES * 8, 10)
+    self.scale:SetPoint("TOPRIGHT", -44, -8)
+    for i, shade in ipairs(VIEW.SHADES) do
+        local color = Flat.Shape(self.scale, nil, shade, 1, "ARTWORK")
+        color:SetSize(8, 10)
+        color:SetPoint("LEFT", (i - 1) * 8, 0)
+    end
+    self.scale.name = Flat.Text(self.scale, 11, C.soft, "RIGHT")
+    self.scale.name:SetPoint("RIGHT", self.scale, "LEFT", -8, 0)
+    self.scale.most = Flat.Text(self.scale, 11, C.soft)
+    self.scale.most:SetPoint("LEFT", self.scale, "RIGHT", 6, 0)
+    self.list = Flat.List(frame, ROW, MakePlace, DrawPlace)
+    self.list:SetPoint("TOPLEFT", 0, -58)
+    self.list:SetPoint("BOTTOMRIGHT")
+end
+
+function places:Draw()
+    local past, days = self.period > 1, PERIODS[self.period][2]
+    local rows, list = nil, {}
+    if past then rows = Wuber:Past(days) else rows = Wuber:Places() end
+    for i, row in ipairs(rows) do list[i] = row end
+    local sort = self.sort
+    table.sort(list, function(a, b)
+        if sort ~= "name" and (a[sort] or -1) ~= (b[sort] or -1) then return (a[sort] or -1) > (b[sort] or -1) end
+        return a.name < b.name
+    end)
+    self.colored = VIEW.FORMATS[sort] and sort or "gold"
+    local most = past and VIEW.Most(list, self.colored) or nil
+    self.most = most or 0
+    for _, row in ipairs(past and {} or list) do self.most = math.max(self.most, row[self.colored] or 0) end
+    if self.most == 0 then self.most = 1 end
+    self.clock:SetShown(past)
+    self.scale:SetShown(most ~= nil)
+    for i, head in ipairs(self.heads) do
+        head.text:SetTextColor(unpack(COLUMNS[i][2] == sort and C.text or C.dim))
+        if COLUMNS[i][2] == self.colored then self.scale.name:SetText(COLUMNS[i][1]) end
+    end
+    if most then
+        self.scale.most:SetText((self.colored == "price" and Short(most) or self.colored == "gold" and Whole(most) or Rate(most)) .. "+")
+    end
+    self.list:SetData(list, "No data")
+end
+
+--------------------------------------------------------------------------------
+-- What you earned
+--------------------------------------------------------------------------------
+
+local income = Page("Income")
+local SPANS = { { "Today", 1 }, { "7 days", 7 }, { "30 days", 30 } }
+local CHART_HEIGHT, BARS_HEIGHT, FOOT = 190, 118, 26
+
+local function BarTip(tip, hit)
+    local bar = hit.data
+    if not bar then return end
+    tip:Title(hit.hourly and date("%H:00", bar.at) or date("%a, %b %d", bar.at))
+    tip:Row("Gold", Money(bar.gold))
+    tip:Row("Rides", tostring(bar.rides))
+    if bar.seconds >= 60 then tip:Row("Advertised", VIEW.Listened(bar.seconds)) end
+end
+
+local function Bar(chart, i)
+    local bar = chart.bars[i]
+    if not bar then
+        bar = CreateFrame("Frame", nil, chart)
+        bar.fill = Flat.Shape(bar, "round5", C.accent, 1, "ARTWORK")
+        bar.fill:SetPoint("BOTTOM")
+        -- Only the top is round.
+        bar.foot = Flat.Shape(bar, nil, C.accent, 1, "ARTWORK")
+        bar.foot:SetPoint("BOTTOM")
+        bar.label = Flat.Text(chart, 10, C.dim, "CENTER")
+        bar.label:SetPoint("TOP", bar, "BOTTOM", 0, -5)
+        Flat.Hover(bar, BarTip)
+        local function Color(color)
+            Flat.Tint(bar.fill, color)
+            bar.foot:SetColorTexture(unpack(color))
+        end
+        bar:HookScript("OnEnter", function() Color(C.lit) end)
+        bar:HookScript("OnLeave", function() Color(C.accent) end)
+        chart.bars[i] = bar
+    end
+    return bar
+end
+
+local function BarLabel(days, i, count, at)
+    if days == 1 then return (i - 1) % 4 == 0 and date("%H", at) or "" end
+    if days == 7 then return date("%a", at) end
+    return (count - i) % 5 == 0 and date("%d", at) or ""
+end
+
+local function DrawChart(chart, days, bars)
+    local most = 0
+    for _, bar in ipairs(bars) do most = math.max(most, bar.gold) end
+    local step = (WIDTH - 24) / #bars
+    for i, data in ipairs(bars) do
+        local bar = Bar(chart, i)
+        bar.data, bar.hourly = data, days == 1
+        bar:SetSize(step, BARS_HEIGHT)
+        bar:SetPoint("BOTTOMLEFT", 12 + (i - 1) * step, FOOT)
+        local tall = most > 0 and data.gold > 0 and math.max(3, data.gold / most * BARS_HEIGHT) or 0
+        local width = math.min(28, step - 2)
+        bar.fill:SetShown(tall >= 12)
+        bar.fill:SetSize(width, math.max(1, tall))
+        bar.foot:SetShown(tall > 0)
+        bar.foot:SetSize(width, math.max(1, tall >= 12 and tall - 6 or tall))
+        bar.label:SetText(BarLabel(days, i, #bars, data.at))
+        bar:Show()
+        bar.label:Show()
+    end
+    for i = #bars + 1, #chart.bars do
+        chart.bars[i]:Hide()
+        chart.bars[i].label:Hide()
+    end
+    chart.most:SetText(most > 0 and Money(most) or "")
+    chart.top:SetShown(most > 0)
+    chart.none:SetShown(most == 0)
+end
+
+local function MakeEarned(row)
+    row.name = Cell(row, 10, 240, true)
+    row.rides = Cell(row, 330, 70)
+    row.average = Cell(row, 430, 90)
+    row.gold = Cell(row, 536, 100, false, 12, true)
+end
+
+local function DrawEarned(row, data)
+    row.name:SetText(data.name)
+    row.rides:SetText(tostring(data.rides))
+    row.average:SetText(Money(math.floor(data.gold / data.rides / 100 + 0.5) * 100))
+    row.gold:SetText(Money(data.gold))
+end
+
+function income:Create(frame)
+    self.span = addon.db.summons.span or 1
+    self.choice = Flat.Choice(frame, { "Today", "7 days", "30 days" }, function(index)
+        self.span, addon.db.summons.span = index, index
+        Summons.Draw()
+    end)
+    self.choice:SetPoint("TOPLEFT")
+    self.choice:Mark(self.span)
+    self.total = Flat.Text(frame, 12, C.soft, "RIGHT")
+    self.total:SetPoint("TOPRIGHT", 0, -5)
+    self.tiles = {}
+    for i, name in ipairs({ "Gold", "Rides", "Gold/h", "Tips" }) do self.tiles[i] = Tile(frame, i, 4, 34, name) end
+    self.chart = Flat.Card(frame)
+    self.chart:SetPoint("TOPLEFT", 0, -98)
+    self.chart:SetSize(WIDTH, CHART_HEIGHT)
+    self.chart.bars = {}
+    local name = Flat.Text(self.chart, 11, C.soft)
+    name:SetPoint("TOPLEFT", 12, -12)
+    name:SetText("Gold")
+    self.chart.top = Flat.Line(self.chart)
+    self.chart.top:SetPoint("BOTTOMLEFT", 12, FOOT + BARS_HEIGHT)
+    self.chart.top:SetPoint("BOTTOMRIGHT", -12, FOOT + BARS_HEIGHT)
+    self.chart.most = Flat.Text(self.chart, 11, C.dim, "RIGHT")
+    self.chart.most:SetPoint("BOTTOMRIGHT", self.chart.top, "TOPRIGHT", 0, 4)
+    self.chart.none = Flat.Text(self.chart, 12, C.dim, "CENTER")
+    self.chart.none:SetPoint("CENTER")
+    self.chart.none:SetText("No rides")
+    local base = Flat.Line(self.chart)
+    base:SetPoint("BOTTOMLEFT", 12, FOOT - 1)
+    base:SetPoint("BOTTOMRIGHT", -12, FOOT - 1)
+    Heads(frame, 300, { { "Place", 10, true }, { "Rides", 330 }, { "Average", 430 }, { "Gold", 536 } })
+    self.list = Flat.List(frame, 26, MakeEarned, DrawEarned)
+    self.list:SetPoint("TOPLEFT", 0, -318)
+    self.list:SetPoint("BOTTOMRIGHT")
+end
+
+function income:Draw()
+    local days, settings = SPANS[self.span][2], addon.db.summons
+    local sum = Summons.Income:Sum(days)
+    self.tiles[1].value:SetText(sum.gold > 0 and Money(math.floor(sum.gold / 100 + 0.5) * 100) or "-")
+    self.tiles[2].value:SetText(sum.rides > 0 and tostring(sum.rides) or "-")
+    self.tiles[3].value:SetText(sum.perHour and Money(math.floor(sum.perHour / 100 + 0.5) * 100) or "-")
+    self.tiles[4].value:SetText(sum.tips > 0 and Money(sum.tips) or "-")
+    self.total:SetText(("All time: %s rides, %s"):format(BreakUpLargeNumbers(settings.rides), Money(math.floor(settings.gold / 10000) * 10000)))
+    DrawChart(self.chart, days, sum.bars)
+    self.list:SetData(sum.places, "")
+end
+
+--------------------------------------------------------------------------------
+-- What happened
+--------------------------------------------------------------------------------
+
+local activity = Page("Activity")
+local NOTE_COLORS = { good = C.good, bad = C.bad, money = C.gold }
+
+function activity:Create(frame)
+    self.list = Flat.List(frame, 24, function(row)
+        row.time = Cell(row, 10, 44, true, 11)
+        row.time:SetTextColor(unpack(C.dim))
+        row.dot = Flat.Icon(row, "dot", 6)
+        row.dot:SetPoint("LEFT", 58, 0)
+        row.text = Cell(row, 74, 460, true)
+    end, function(row, note)
+        row.time:SetText(date("%H:%M", note.at))
+        Flat.Tint(row.dot, NOTE_COLORS[note.kind] or C.dim)
+        row.text:SetText(note.text .. (note.count > 1 and Flat.Paint(" ×" .. note.count, C.dim) or ""))
+    end)
+    self.list:SetAllPoints()
+end
+
+function activity:Draw() self.list:SetData(Summons:Notes(), "Nothing yet") end
+
+--------------------------------------------------------------------------------
+-- Your texts and alerts
+--------------------------------------------------------------------------------
+
+local settings = Page("Settings", true)
+local TEXTS = { { "advert", "Chat post" }, { "greet", "Whisper on cast" }, { "thanks", "Whisper after payment" }, { "tip", "Whisper after tip" } }
+local LONGEST = 200 -- letters of a text of yours
+local POST = 34     -- the row that posts the first of them
+
+local function OnPostChannel(self)
+    local items = { { text = "Post in" } }
+    for _, channel in ipairs(Summons.Chat:Channels()) do
+        items[#items + 1] = { text = channel.short, on = addon.db.summons.post == channel.short, click = function()
+            addon.db.summons.post = channel.short
+            Summons.Draw()
+        end }
+    end
+    Flat.Menu(self, items)
+end
+
+function settings:Create(frame)
+    self.inputs = {}
+    for i, entry in ipairs(TEXTS) do
+        local key, top = entry[1], (i - 1) * 58 + (i > 1 and POST or 0)
+        local name = Flat.Text(frame, 12, C.soft)
+        name:SetPoint("TOPLEFT", 0, -top - 4)
+        name:SetText(entry[2])
+        local words = Flat.Text(frame, 11, C.dim, "RIGHT")
+        words:SetPoint("TOPRIGHT", 0, -top - 5)
+        words:SetText("{place} {price}" .. (key ~= "advert" and " {name}" or ""))
+        local input = Flat.Input(frame, WIDTH, 28, function(text) addon.db.summons.texts[key] = text end, false, LONGEST)
+        input:SetPoint("TOPLEFT", 0, -top - 22)
+        input.hint:SetText("Off")
+        function input:Reset() self:SetText(addon.db.summons.texts[key]) end
+        self.inputs[i] = input
+    end
+    local top = #TEXTS * 58 + POST + 14
+    self.undercut = Flat.Switch(frame, "Undercut alert", function(on) addon.db.wuber.alert = on end)
+    self.undercut:SetPoint("TOPLEFT", 0, -top)
+    self.afk = Flat.Switch(frame, "AFK alert", function(on) addon.db.wuber.afkAlert = on end)
+    self.afk:SetPoint("TOPLEFT", 0, -top - 30)
+
+    self.channel = Flat.Button(frame, "", 200, 28, "soft", OnPostChannel)
+    self.channel:SetPoint("TOPLEFT", self.inputs[1], "BOTTOMLEFT", 0, -6)
+    Flat.Icon(self.channel, "down", 12):SetPoint("RIGHT", -8, 0)
+    self.post = Flat.Button(frame, "", 76, 28, "soft", function()
+        Summons.Chat:Post()
+        Summons.Draw()
+    end)
+    self.post:SetPoint("LEFT", self.channel, "RIGHT", 6, 0)
+    Flat.Hover(self.post, function(tip) tip:Line(Summons:Fill(addon.db.summons.texts.advert), C.text) end)
+end
+
+function settings:Draw()
+    for _, input in ipairs(self.inputs) do
+        if not input:HasFocus() then input:Reset() end
+    end
+    self.undercut:SetOn(addon.db.wuber.alert)
+    self.afk:SetOn(addon.db.wuber.afkAlert)
+    local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
+    self.post:SetText(wait > 0 and wait .. " s" or "Post")
+    self.post:SetEnabled(channel ~= nil and wait == 0 and addon.db.summons.texts.advert ~= "")
+    self.channel:SetText(channel and channel.short or "Channel")
+end

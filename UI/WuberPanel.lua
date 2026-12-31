@@ -1,4 +1,6 @@
--- The Wuber panel, docked to the side of Wuber's window and shown with it: the
+-- The Wuber panel, docked to the side of Wuber's window and shown with it.
+-- Without Wuber the summons window has all of it (UI/SummonsPages.lua), which takes
+-- some of the words and colors from here. The panel shows the
 -- drivers at your place in the order riders get them, with the riders each has,
 -- the channel they were heard on, the rides they do an hour and what they ask;
 -- whether you share riders with the cheapest, when a price you lowered counts,
@@ -20,8 +22,8 @@
 -- them all, to leave some and make room. Then come the rides an hour with extra
 -- channels on and off. The button beside the alerts marks you as busy, which
 -- Wuber does by itself only with the box under it ticked. The X hides the
--- panel; a button at the top of Wuber's selling page then brings it back, as
--- /rsah wuber does.
+-- panel; a button at the top of Wuber's selling page or of the summons window
+-- then brings it back, as /rsah wuber does.
 
 local _, addon = ...
 local UI = addon.UI
@@ -57,6 +59,9 @@ local GREEN = { 0.25, 0.9, 0.25 }
 local RED = { 1, 0.3, 0.3 }
 
 local panel
+
+-- The window the panel is at, nil before it is made and without Wuber.
+local function Host() return not Wuber.stand and WuberFrame or nil end
 
 -- "3:05"
 local function Clock(seconds)
@@ -186,12 +191,12 @@ end
 local function StateText()
     local mine = Wuber.mine
     if not mine then return "Not set up in Wuber on this character", GRAY end
-    if mine.state == "closed" then return "You're closed", GRAY end
+    if mine.state == "closed" then return "Not advertising", GRAY end
     if mine.state == "paused" then
         if mine.manual then return "You're paused: nobody can book you", RED end
         if mine.roaming then
             local left = mine.roaming - GetTime()
-            return "Paused by Wuber for roaming: " .. (left > 0 and Clock(left) .. " left" or "ends soon"), RED
+            return "Paused for roaming: " .. (left > 0 and Clock(left) .. " left" or "ends soon"), RED
         end
         if Wuber:PausedAFK() then return "Paused by Wuber: you're AFK", RED end
         return "Paused by Wuber: away, or crew or shards short", RED
@@ -200,7 +205,9 @@ local function StateText()
         if mine.lastRide then return "Closing: no new riders", RED end
         return "Busy: direct requests only", RED
     end
-    if mine.state ~= "open" then return "Not listed: crew short or no summoning spot", RED end
+    if mine.state ~= "open" then
+        return Wuber.stand and "No channel joined" or "Not listed: crew short or no summoning spot", RED
+    end
     if mine.shares then
         local others = Wuber.sharing - 1
         if Wuber.ahead then
@@ -643,13 +650,13 @@ local function UpdatePlace(row, data)
     end
 end
 
--- What gets the lightest color: only one of ten hours has more, so a single odd
--- one doesn't leave all others dark.
-local function Most(rows)
+-- What gets the lightest color, by the column of that key: only one of ten hours
+-- has more, so a single odd one doesn't leave all others dark.
+local function Most(rows, key)
     local values = {}
     for _, row in ipairs(rows) do
         for _, hour in pairs(row.hours) do
-            local value = hour[Colored()]
+            local value = hour[key]
             if value and value > 0 then values[#values + 1] = value end
         end
     end
@@ -669,7 +676,7 @@ local function UpdatePlaces()
     for _, head in ipairs(places.heads) do head.text:SetTextColor(unpack(head.key == sortBy and WHITE or GOLD)) end
     places.message:SetShown(#list == 0)
 
-    local most = past and Most(list) or nil
+    local most = past and Most(list, Colored()) or nil
     places.most = most or 1
     places.scale:SetShown(most ~= nil)
     if most then
@@ -694,7 +701,7 @@ local function PlacePlaces()
         return
     end
     local left, right, top
-    for _, window in ipairs({ WuberFrame or false, panel or false }) do
+    for _, window in ipairs({ Host() or false, panel or false }) do
         if window and window:IsVisible() and window:GetLeft() then
             local scale = window:GetEffectiveScale() / places:GetEffectiveScale()
             left = math.min(left or math.huge, window:GetLeft() * scale)
@@ -810,6 +817,7 @@ local function CreatePlaces()
 end
 
 function addon:ToggleWuberPlaces()
+    if Wuber.stand then return self:ShowSummonsPage("Places") end
     if not Wuber:Available() then
         self:Print("Wuber isn't loaded.")
         return
@@ -926,9 +934,9 @@ local function UpdateChannels()
     end
     for i, chip in ipairs(panel.chips) do chip:SetShown(channels ~= nil and channels[i] ~= nil) end
 
-    local extra = addon.db.wuber.extra
-    panel.extra:SetShown(channels ~= nil)
-    panel.extra.label:SetShown(channels ~= nil)
+    local extra, choice = addon.db.wuber.extra, channels ~= nil and not Wuber.stand
+    panel.extra:SetShown(choice)
+    panel.extra.label:SetShown(choice)
     panel.perHour:SetShown(channels ~= nil)
     panel.places:SetShown(channels ~= nil)
     if not channels then
@@ -938,32 +946,36 @@ local function UpdateChannels()
     local count, limit = Wuber:ChannelCount()
     panel.places.text:SetText(("%d/%d"):format(count, limit))
     UpdateChat()
+    if not choice then
+        panel.perHour:SetText("Rides/h: " .. PerHour(true))
+        return
+    end
     panel.extra:SetChecked(extra)
     panel.perHour:SetText(("Rides/h: %s%s on|r, %s%s off|r"):format(extra and "|cffffffff" or "|cff808080", PerHour(true),
         extra and "|cff808080" or "|cffffffff", PerHour(false)))
 end
 
--- Right of Wuber's window, or left of it when only that side has room.
+-- Right of the window, or left of it when only that side has room.
 local function Dock()
-    local window = WuberFrame
+    local window, gap = Host(), GAP
     local scale = window:GetEffectiveScale()
     local left, right = window:GetLeft(), window:GetRight()
     if not left then return end
     local roomRight = UIParent:GetRight() * UIParent:GetEffectiveScale() - right * scale
-    local toLeft = roomRight < (GAP + WIDTH) * scale and left * scale > roomRight
+    local toLeft = roomRight < (gap + WIDTH) * scale and left * scale > roomRight
     if panel.toLeft == toLeft then return end
     panel.toLeft = toLeft
     panel:ClearAllPoints()
     if toLeft then
-        panel:SetPoint("TOPRIGHT", window, "TOPLEFT", -GAP, 0)
+        panel:SetPoint("TOPRIGHT", window, "TOPLEFT", -gap, 0)
     else
-        panel:SetPoint("TOPLEFT", window, "TOPRIGHT", GAP, 0)
+        panel:SetPoint("TOPLEFT", window, "TOPRIGHT", gap, 0)
     end
 end
 
 -- The button that brings the panel back, while it is hidden and has a spot.
 local function PlaceOpener()
-    if not panel then return end
+    if not panel or not panel.opener then return end
     local opener, spot = panel.opener, Wuber:ButtonSpot()
     opener:SetShown(addon.db.wuber.hidden and spot ~= nil)
     if not spot or opener.spot == spot then return end
@@ -1012,14 +1024,15 @@ end
 -- WuberChannels.lua isn't loaded.
 local function UpdateBusy()
     local busy, mine = Wuber.Busy and Wuber:Busy(), Wuber.mine
-    for _, part in ipairs({ panel.busy, panel.autoBusy, panel.autoBusy.label }) do part:SetShown(busy ~= nil) end
+    panel.busy:SetShown(busy ~= nil)
+    for _, part in ipairs({ panel.autoBusy, panel.autoBusy.label }) do part:SetShown(busy ~= nil and not Wuber.stand) end
     panel.busy:SetEnabled(busy or mine ~= nil and mine.state ~= "closed")
     if busy then panel.busy:LockHighlight() else panel.busy:UnlockHighlight() end
     panel.autoBusy:SetChecked(addon.db.wuber.autoBusy)
 end
 
 local function Refresh()
-    if not panel or not WuberFrame:IsVisible() then return end
+    if not panel or not Host():IsVisible() then return end
     PlaceOpener()
     if not panel:IsVisible() then return end
     Dock()
@@ -1030,7 +1043,7 @@ local function Refresh()
 
     local others = #Wuber.rows - (Wuber.mine and 1 or 0)
     panel.message:SetShown(others == 0)
-    panel.message:SetText(("No other driver here\n%d at other places"):format(Wuber.elsewhere))
+    panel.message:SetText(("No other driver here\n%d elsewhere"):format(Wuber.elsewhere))
     panel.limit:SetText(Wuber.limit and ("Prices up to %s share riders evenly"):format(addon.Money(Wuber.limit, true)) or "")
     UpdateShare()
     UpdateWait()
@@ -1044,7 +1057,7 @@ local function Refresh()
 end
 
 local function Create()
-    panel = CreateFrame("Frame", "RichSnobsAHWuberPanel", WuberFrame, "BackdropTemplate")
+    panel = CreateFrame("Frame", "RichSnobsAHWuberPanel", Host(), "BackdropTemplate")
     panel:Hide()
     panel:SetSize(WIDTH, HEIGHT)
     panel:EnableMouse(true)
@@ -1186,14 +1199,12 @@ local function Create()
     panel.match:SetPoint("RIGHT", -10, 0)
     panel.match:SetScript("OnClick", function() Wuber:Match() end)
     panel.match:SetScript("OnEnter", function(self)
-        UI.Tooltip(self, "Match the cheapest", "Sets your Wuber price to the cheapest other driver's here, busy ones included, but not paused or in WUBER HOUR",
-            "A lower price counts in riders' lists after 10 minutes, a higher one at once")
+        UI.Tooltip(self, "Match the cheapest")
     end)
     panel.match:SetScript("OnLeave", GameTooltip_Hide)
     panel.match:SetMotionScriptsWhileDisabled(true)
 
-    panel.opener = Wuber:MakeButton("Drivers", "Drivers here",
-        "Shows the other drivers at your place, their prices and your group again.")
+    panel.opener = Wuber:MakeButton("Drivers", "Drivers here")
         or UI.Button(WuberFrame, "Drivers", 84, 24)
     panel.opener:SetScript("OnClick", function() addon:ToggleWuberPanel() end)
     Wuber:OnPage(PlaceOpener)
@@ -1205,7 +1216,7 @@ end
 
 -- Wuber makes its window at login, so the first look at the drivers finds it.
 addon:Listen("WUBER", function()
-    if not panel and WuberFrame and not InCombatLockdown() then Create() end
+    if not panel and Host() and not InCombatLockdown() then Create() end
     Refresh()
     UpdatePlaces()
 end)
@@ -1220,11 +1231,17 @@ addon:Listen("WUBER_TICK", function()
 end)
 
 function addon:ToggleWuberPanel()
+    local settings = self.db.wuber
+    if Wuber.stand then return self:ShowSummonsPage("Here") end
     if not panel then
-        self:Print("Wuber isn't loaded.")
+        if not Wuber:Available() then self:Print("Wuber isn't loaded.") end
         return
     end
-    local settings = self.db.wuber
     settings.hidden = not settings.hidden
     ShowPanel()
 end
+
+-- For the summons window.
+Wuber.StateText, Wuber.Rate, Wuber.Clock, Wuber.STANDINGS = StateText, Rate, Clock, STANDINGS
+Wuber.TONES = { good = GREEN, bad = RED, dim = GRAY, text = WHITE } -- the colors StateText gives
+Wuber.PLACE_VIEW = { SHADES = SHADES, FORMATS = FORMATS, Most = Most, Listened = Listened }

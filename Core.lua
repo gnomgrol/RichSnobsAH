@@ -95,6 +95,17 @@ function addon.Money(copper, exact)
     return sign .. text
 end
 
+-- "2g 50s" without colors.
+function addon.PlainMoney(copper)
+    copper = math.floor(copper + 0.5)
+    local gold, silver, rest = math.floor(copper / 10000), math.floor(copper / 100) % 100, copper % 100
+    local parts = {}
+    if gold > 0 then parts[1] = BreakUpLargeNumbers(gold) .. "g" end
+    if silver > 0 then parts[#parts + 1] = silver .. "s" end
+    if rest > 0 or #parts == 0 then parts[#parts + 1] = rest .. "c" end
+    return table.concat(parts, " ")
+end
+
 -- "25 min", "3 h", "2 d"
 function addon.Age(seconds)
     seconds = math.max(0, seconds or 0)
@@ -177,6 +188,10 @@ SlashCmdList.RICHSNOBSAH = function(message)
         addon:ToggleMinimapButton()
     elseif message == "wuber" then
         addon:ToggleWuberPanel()
+    elseif message == "wuber on" then
+        addon.Summons.SwitchWuber(true)
+    elseif message == "summons" then
+        addon:ToggleSummons()
     elseif message == "places" then
         addon:ToggleWuberPlaces()
     else

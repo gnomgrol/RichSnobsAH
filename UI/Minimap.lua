@@ -10,10 +10,13 @@ local launcher = LibStub("LibDataBroker-1.1"):NewDataObject(addonName, {
     type = "launcher",
     text = "RichSnobsAH",
     icon = "Interface\\Icons\\INV_Misc_Coin_02",
-    OnClick = function() addon:Toggle() end,
+    OnClick = function(_, button)
+        if button == "RightButton" then addon:ToggleSummons() else addon:Toggle() end
+    end,
     OnTooltipShow = function(tooltip)
         tooltip:AddLine("RichSnobsAH")
         tooltip:AddLine("Click to open your lists. Drag to move.", 1, 1, 1)
+        tooltip:AddLine("Right-click for summons.", 1, 1, 1)
     end,
 })
 

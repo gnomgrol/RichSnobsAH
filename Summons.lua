@@ -1,0 +1,1211 @@
+-- Selling summons without another addon: what you offer, the riders you have,
+-- and what your next click does. The way of a ride:
+--
+--   asks     they want a summon and wait for your yes
+--   queued   you said yes, but your group is full
+--   invited  the invite is out
+--   waiting  in your group, to be summoned
+--   casting  the ritual runs; your clickers have to click the portal
+--   offered  the summon is up, they have to take it
+--   landed   they stand beside you and pay by trade
+--   paid     thanked, and out of the group with the next click
+--
+-- How riders find you is not known here. Each way is a net of its own: riders
+-- with Wuber (SummonsWuber.lua) and whispers (SummonsChat.lua), and the next
+-- addon people use goes beside them. A net has these functions, all but the
+-- first two optional:
+--
+--   Open(), Close()           you start or stop selling
+--   Changed()                 your price, place or free seats are others
+--   Accept(ride, seconds)     you take them, with the invite about then
+--   Refuse(ride, reason)      "price", "full", "closed", "busy"
+--   Queue(ride, position)     their place in line
+--   Grouped(ride)             they have to leave their group first
+--   Stage(ride, stage)        "invited", "summoning", "portal", "arrived",
+--                             "paid", "done", "failed"
+--   Tick(now)                 once a second
+--   Book(driver), Unbook()    you want a summon of another driver, or no longer
+--
+-- and calls Request, Cancelled, NoSummon, Driver, DriverGone, PortNews and Note
+-- below.
+--
+-- The game wants a real click for the cast, for taking a trade and for
+-- removing somebody, so those three are the big button's (UI/SummonsWindow.lua),
+-- by Next. Inviting, opening the trade and the thanks go by themselves.
+-- Blizzard's own "are you sure" after a trade is out of reach for addons.
+--
+-- Whoever asks for a summon is invited at once while you advertise. For a while
+-- after you stopped they still get on the list, and your click takes them.
+--
+-- Your clickers are kept by name for each place, so one click invites those of
+-- the place you're at. They never count as riders.
+
+local _, addon = ...
+
+local Summons = {}
+addon.Summons = Summons
+
+local RITUAL = 698           -- Ritual of Summoning
+local SHARD = 6265           -- Soul Shard
+local TRADE_DISTANCE = 2     -- for CheckInteractDistance
+
+local INVITE_LASTS = 60      -- seconds an invite may stay without an answer
+local OFFER_LASTS = 125      -- the same for a summon; the game's own box lasts 2 minutes
+local NOT_CAST = 1.5         -- seconds after your click in which the cast has to start
+local PROOF = 1.5            -- seconds after the ritual in which the shard goes or the summon shows
+local TRADE_AFTER = 1        -- seconds after they land until the trade opens
+local TRADE_AGAIN = 20       -- seconds until it is opened once more
+local TRADE_TRIES = 2        -- times it opens by itself
+local TRADE_DONE = 3         -- seconds in which "Trade complete" belongs to the trade that closed
+local OLD_PRICE = 360        -- seconds a price you asked before still counts
+local GONE = 660             -- seconds without a word until a driver is off the list
+local ASK_AGAIN = 60         -- seconds until the same driver can be asked for a port again
+local RELOAD = 120           -- seconds in which a login counts as a /reload
+local ASKS_LAST = 600        -- seconds until somebody you never invited is off the list
+local NEW_ANSWER = 15        -- seconds in which the game may still show their answer to an earlier summon
+local BESIDE = 0.05          -- of a map's width and height: closer drivers are at your place, whatever they call it
+local EVERYONE = 40          -- riders at most, in line included
+local LATE = 1800            -- seconds after you stopped in which somebody who asks still gets on the list
+local LATE_ANSWER = 15       -- seconds one of those waits before their addon hears that you stopped
+local INVITE_SHOWN = 60      -- seconds a clicker counts as invited
+local NOTES = 80             -- lines kept of what happened
+local SAME_NOTE = 45         -- seconds in which the same line is only counted up
+local PORT_OVER = 25         -- seconds the end of a booking stays to be read
+Summons.LOWEST = 10000       -- riders with Wuber don't see a driver who asks less
+
+local rides = {}             -- in the order they asked
+local lifts = {}             -- your clickers you want to summon: like a ride, but nobody pays or leaves
+local nets = {}              -- [name] = net
+local members = {}           -- [key] = { unit, name, class, online }: your group without you
+local drivers = {}           -- [key] = the other sellers: { key, name, address, net, place, map, x, y, price, state,
+                             -- riders, channel, heard }
+local prices = {}            -- [a price you asked before] = until when it still counts
+local portAsked = {}         -- [driver key] = when you asked them for a port
+local open = false
+local busy = false           -- riders who only want any driver go to the others first
+local IN_GROUP = "In another group"
+local cast                   -- the ritual under way: { ride, clicked, shards, started, channel, ended, broken }
+local trade                  -- the open trade: { key, ride, money, giving, mine, theirs, purse }
+local lastTrade              -- the one before: the same, with closed = when
+local notes = {}             -- what happened, the latest first: { at, text, kind, count }
+local called = {}            -- [clicker key] = when you invited them
+local asked, served = 0, 0   -- how many asked and paid since you opened
+local port                   -- the summon you booked: { key, name, address, place, price, net, state, note, at }
+
+--------------------------------------------------------------------------------
+-- Names, places and texts
+--------------------------------------------------------------------------------
+
+-- Values the game keeps secret from addons read as nil.
+local function Plain(value)
+    if issecretvalue and issecretvalue(value) then return nil end
+    return value
+end
+
+-- "Ana Smith" of "Ana Smith-Everlook". A surname comes after a space.
+local function Person(name)
+    name = Plain(name)
+    if type(name) ~= "string" or name == "" then return nil end
+    return name:match("^(%S+ %S+)%-.+$") or name:match("^(.-)%-[^%-]+$") or name
+end
+
+local function Key(name)
+    local person = Person(name)
+    return person and person:lower()
+end
+
+-- The game gives the surname as a second value.
+local function NameOf(unit)
+    local first, surname = UnitName(unit)
+    first, surname = Plain(first), Plain(surname)
+    if not first or first == "" or first == UNKNOWNOBJECT then return nil end
+    return surname and surname ~= "" and first .. " " .. surname or first
+end
+
+local function Settings() return addon.db.summons end
+
+-- Places people ask for by the name of the spot and not of the zone.
+local SPOTS = {}
+for spot in ([[
+Gadgetzan;Booty Bay;Everlook;Ratchet;Light's Hope Chapel;Theramore Isle;Feathermoon Stronghold;Nijel's Point;
+Aerie Peak;Southshore;Menethil Harbor;Chillwind Camp;Nethergarde Keep;Morgan's Vigil;Thorium Point;Cenarion Hold;
+Marshal's Refuge;Talonbranch Glade;Talrendis Point;Astranaar;Auberdine;Sentinel Hill;Darkshire;Lakeshire;Thelsamar;
+Refuge Pointe;Stonetalon Peak;Thalanaar;Blackrock Mountain;Maraudon;Dire Maul;Zul'Farrak;Uldaman;Stratholme;Scholomance;
+The Scarlet Monastery;Caverns of Time;Zul'Gurub;The Temple of Atal'Hakkar;Gnomeregan;Kargath;Stonard;Orgrimmar;Crossroads;
+Splintertree Post;Camp Taurajo;Camp Mojache;Freewind Post;Shadowprey Village;Tarren Mill;Hammerfall;Revantusk Village;
+Grom'gol Base Camp;Flame Crest;Bloodvenom Post;Valormok;Zoram'gar Outpost;Sun Rock Retreat;Brackenwall Village]]):gmatch("[^;]+") do
+    SPOTS[strtrim(spot):lower()] = true
+end
+
+-- The name riders look for where you stand.
+function Summons:Here()
+    local spot = Plain(GetSubZoneText()) or ""
+    if SPOTS[spot:lower()] then return spot end
+    local zone = Plain(GetRealZoneText()) or ""
+    return zone ~= "" and zone or spot
+end
+
+function Summons:Place() return Settings().place or self:Here() end
+
+-- Where you stand: the map, and how far along and down it, from 0 to 1.
+function Summons:Position()
+    local map = Plain(C_Map.GetBestMapForUnit("player"))
+    local at = map and C_Map.GetPlayerMapPosition(map, "player")
+    if not at then return map end
+    local x, y = at:GetXY()
+    return map, Plain(x), Plain(y)
+end
+
+-- "2g50", "3g" or "90s", as players type a price; copper is rounded off.
+function Summons.Brief(price)
+    local silver = math.floor(price / 100 + 0.5)
+    local gold, rest = math.floor(silver / 100), silver % 100
+    if gold == 0 then return rest .. "s" end
+    return rest == 0 and gold .. "g" or ("%dg%02d"):format(gold, rest)
+end
+
+-- Your text with "{place}", "{price}" and "{name}" filled in; "{dest}" is
+-- Wuber's word for the place.
+function Summons:Fill(text, ride)
+    local words = { place = self:Place(), dest = self:Place(), price = Summons.Brief(ride and ride.price or Settings().price),
+        name = ride and ride.name:match("^%S+") or "" }
+    return (text:gsub("{(%a+)}", words))
+end
+
+-- The game takes no whisper from an addon in a fight; this one waits for its end
+-- if later is still good.
+local waiting = {}
+local function Whisper(address, text, later)
+    if text == "" then return false end
+    if InCombatLockdown() then
+        if later then waiting[#waiting + 1] = { address = address, text = text } end
+        return false
+    end
+    return (pcall(C_ChatInfo.SendChatMessage, text, "WHISPER", nil, address))
+end
+
+addon:On("PLAYER_REGEN_ENABLED", function()
+    local held = waiting
+    waiting = {}
+    for _, line in ipairs(held) do Whisper(line.address, line.text) end
+end)
+
+Summons.Plain, Summons.Key, Summons.Person, Summons.NameOf = Plain, Key, Person, NameOf
+
+-- The list, the button or both are to be drawn anew.
+local function Draw() addon:Fire("SUMMONS") end
+
+-- kind: "good", "bad", "money" or nil. A line said again within a while is only
+-- counted up. add: a word that joins the line's end instead, as with channels.
+function Summons:Note(text, kind, add)
+    local now, last = time(), notes[1]
+    if last and last.base == text and now - last.at < SAME_NOTE then
+        last.at = now
+        if not add then
+            last.count = last.count + 1
+        elseif not last.text:find(add, 1, true) then
+            last.text = last.text .. ", " .. add
+        end
+    else
+        table.insert(notes, 1, { at = now, base = text, text = add and text .. " " .. add or text, kind = kind, count = 1 })
+        notes[NOTES + 1] = nil
+    end
+    Draw()
+end
+
+function Summons:Notes() return notes end
+
+--------------------------------------------------------------------------------
+-- Your group
+--------------------------------------------------------------------------------
+
+local function Units()
+    local out = {}
+    if IsInRaid() then
+        for i = 1, GetNumGroupMembers() do out[#out + 1] = "raid" .. i end
+    else
+        for i = 1, 4 do out[#out + 1] = "party" .. i end
+    end
+    return out
+end
+
+local function ReadGroup()
+    wipe(members)
+    for _, unit in ipairs(Units()) do
+        local name = UnitExists(unit) and not UnitIsUnit(unit, "player") and NameOf(unit)
+        if name then
+            local _, class = UnitClass(unit)
+            members[name:lower()] = { unit = unit, name = name, class = Plain(class),
+                online = Plain(UnitIsConnected(unit)) ~= false }
+        end
+    end
+end
+
+local function Leads() return not IsInGroup() or UnitIsGroupLeader("player") end
+
+-- How many more fit into the group, those invited counted as in it.
+function Summons:Seats()
+    local taken = 1
+    for _ in pairs(members) do taken = taken + 1 end
+    for _, ride in ipairs(rides) do
+        if ride.state == "invited" and not members[ride.key] then taken = taken + 1 end
+    end
+    return math.max(0, (IsInRaid() and 40 or 5) - taken)
+end
+
+local function Near(unit)
+    if InCombatLockdown() then return false end
+    return Plain(CheckInteractDistance(unit, TRADE_DISTANCE)) == true
+end
+
+-- What the game says of a summon at them: "up", "taken", "refused" or nil.
+local function Answered(unit)
+    local Status = C_IncomingSummon and C_IncomingSummon.IncomingSummonStatus
+    local ok, status = pcall(Status or tostring, unit)
+    status = ok and Plain(status)
+    return status == 1 and "up" or status == 2 and "taken" or status == 3 and "refused" or nil
+end
+
+--------------------------------------------------------------------------------
+-- What you offer
+--------------------------------------------------------------------------------
+
+function Summons:AddNet(name, net)
+    net.name = name
+    nets[name] = net
+end
+
+local function Tell(what, ...)
+    for _, net in pairs(nets) do
+        if net[what] then net[what](net, ...) end
+    end
+end
+
+local function TellRide(ride, what, ...)
+    local net = nets[ride.net]
+    if net and net[what] then net[what](net, ride, ...) end
+end
+
+local function Changed()
+    if open then Tell("Changed") end
+    Draw()
+end
+
+-- Wuber speaks under your name as well, and two of them confuse riders.
+function Summons:Blocked()
+    return C_AddOns.IsAddOnLoaded("Wuber") and "Wuber" or nil
+end
+
+function Summons:IsOpen() return open end
+
+-- How many asked for a summon since you opened, and how many paid.
+function Summons:Asked() return asked, served end
+
+-- Whether you stopped only a while ago.
+function Summons:Late()
+    local closed = Settings().closed
+    return not open and closed ~= nil and time() - closed < LATE and not self:Blocked()
+end
+
+function Summons:Open()
+    if open or self:Blocked() then return end
+    open, asked, served = true, 0, 0
+    self:Note("Advertising on", "good")
+    ReadGroup()
+    Tell("Open")
+    Draw()
+end
+
+-- Riders in your group or invited stay, and so does who whispered you. Those
+-- whose addon waits for an answer are told.
+function Summons:Close()
+    if not open then return end
+    open, busy = false, false
+    Settings().closed = time()
+    self:Note("Advertising off")
+    for i = #rides, 1, -1 do
+        local ride = rides[i]
+        if ride.id and (ride.state == "asks" or ride.state == "queued") then
+            TellRide(ride, "Refuse", "closed")
+            table.remove(rides, i)
+        end
+    end
+    Tell("Close")
+    Draw()
+end
+
+function Summons:IsBusy() return busy end
+
+function Summons:SetBusy(on)
+    busy = open and on or false
+    Changed()
+end
+
+function Summons:SetPrice(price)
+    local settings = Settings()
+    if not price or price < Summons.LOWEST or price == settings.price then return end
+    prices[settings.price] = GetTime() + OLD_PRICE
+    settings.price = price
+    Changed()
+end
+
+-- nil for the place you're at.
+function Summons:SetPlace(place)
+    Settings().place = place
+    Changed()
+end
+
+--------------------------------------------------------------------------------
+-- Riders
+--------------------------------------------------------------------------------
+
+function Summons:Rides() return rides end
+
+function Summons:Ride(key)
+    for _, ride in ipairs(rides) do
+        if ride.key == key then return ride end
+    end
+end
+
+-- The others in your group, without your clickers: { key, name, class }.
+function Summons:Helpers()
+    local out = {}
+    for key, member in pairs(members) do
+        if not self:Ride(key) and not self:IsClicker(key) then out[#out + 1] = { key = key, name = member.name, class = member.class } end
+    end
+    table.sort(out, function(a, b) return a.name < b.name end)
+    return out
+end
+
+-- "Ana Smith" of "ana  smith".
+local function Proper(name)
+    name = strtrim(name):gsub("%s+", " ")
+    return (name:gsub("(%S)(%S*)", function(first, rest) return first:upper() .. rest end))
+end
+
+local function ClickersAt(place, make)
+    local all, key = Settings().clickers, place:lower()
+    if make and not all[key] then all[key] = {} end
+    return all[key] or {}
+end
+
+-- Your clickers for the place you summon to: { key, name, state }, the state being
+-- "here", "off" (in the group, not online), "invited" or nil.
+function Summons:Clickers()
+    local out = {}
+    for _, name in ipairs(ClickersAt(self:Place())) do
+        local key = name:lower()
+        local member, at = members[key], called[key]
+        out[#out + 1] = { key = key, name = name, state = member and (member.online and "here" or "off")
+            or at and GetTime() - at < INVITE_SHOWN and "invited" or nil }
+    end
+    return out
+end
+
+function Summons:IsClicker(key)
+    for _, names in pairs(Settings().clickers) do
+        for _, name in ipairs(names) do
+            if name:lower() == key then return true end
+        end
+    end
+    return false
+end
+
+-- A name of a letter or none is no name.
+function Summons:AddClicker(name)
+    name = Proper(name)
+    if #name < 2 then return end
+    local names = ClickersAt(self:Place(), true)
+    for _, other in ipairs(names) do
+        if other:lower() == name:lower() then return end
+    end
+    names[#names + 1] = name
+    self:NoRider(name:lower())
+    Draw()
+end
+
+function Summons:RemoveClicker(key)
+    local names = ClickersAt(self:Place())
+    for i, name in ipairs(names) do
+        if name:lower() == key then table.remove(names, i) break end
+    end
+    if #names == 0 then Settings().clickers[self:Place():lower()] = nil end
+    Draw()
+end
+
+local function Call(name)
+    if not Leads() or Summons:Seats() == 0 then return end
+    if pcall(C_PartyInfo.InviteUnit, name) then called[name:lower()] = GetTime() end
+end
+
+-- Invites those who aren't in your group yet.
+function Summons:InviteClickers()
+    for _, clicker in ipairs(self:Clickers()) do
+        if not members[clicker.key] then Call(clicker.name) end
+    end
+    Draw()
+end
+
+-- Whether they are in your group for another reason than a summon.
+function Summons:IsHelper(key) return members[key] ~= nil and not self:Ride(key) end
+
+function Summons:ClassOf(key) return members[key] and members[key].class end
+
+local function Drop(ride)
+    for _, list in ipairs({ rides, lifts }) do
+        for i, other in ipairs(list) do
+            if other == ride then table.remove(list, i) break end
+        end
+    end
+    if cast and cast.ride == ride then cast = nil end
+end
+
+local function Set(ride, state, note)
+    ride.state, ride.at, ride.note = state, GetTime(), note
+    Changed()
+end
+
+-- Tells everybody in line their place, once it is another.
+local function TellQueue()
+    local position = 0
+    for _, ride in ipairs(rides) do
+        if ride.state == "queued" then
+            position = position + 1
+            if ride.position ~= position then
+                ride.position = position
+                TellRide(ride, "Queue", position)
+            end
+        end
+    end
+end
+
+local function Invite(ride)
+    local ok = pcall(C_PartyInfo.InviteUnit, ride.address)
+    if not ok then return Set(ride, "asks", "Invite failed") end
+    Set(ride, "invited")
+    Summons:Note(("%s invited"):format(ride.name))
+    TellRide(ride, "Stage", "invited")
+end
+
+local function Joined(ride)
+    ride.inGroup = true
+    Set(ride, "waiting")
+    Summons:Note(("%s joined"):format(ride.name), "good")
+    addon:Fire("SUMMONS_JOINED", ride)
+end
+
+function Summons:Accept(ride)
+    if ride.state ~= "asks" then return end
+    if members[ride.key] then
+        TellRide(ride, "Accept", 0)
+        return Joined(ride)
+    end
+    if not Leads() then return Set(ride, "asks", "Requires lead") end
+    if self:Seats() > 0 then
+        TellRide(ride, "Accept", 3)
+        return Invite(ride)
+    end
+    local before = 0
+    for _, other in ipairs(rides) do
+        if other.state == "queued" then before = before + 1 end
+    end
+    TellRide(ride, "Accept", 60 * (before + 1))
+    Set(ride, "queued")
+    TellQueue()
+end
+
+-- Takes a rider off the list; one in your group is then to be removed from it.
+local function TellNo(ride, reason)
+    if ride.state == "asks" or ride.state == "queued" or ride.state == "invited" then
+        TellRide(ride, "Refuse", reason or "busy")
+    elseif ride.state ~= "paid" then
+        TellRide(ride, "Stage", "done")
+    end
+end
+
+-- Whoever is a clicker from now on stays in the group and is no rider any more.
+function Summons:NoRider(key)
+    local ride = self:Ride(key)
+    if not ride then return end
+    TellNo(ride)
+    local running = cast and cast.ride == ride and cast
+    Drop(ride)
+    if trade and trade.ride == ride then trade.ride = nil end
+    if running then
+        cast, ride.clicker, ride.greeted = running, true, true
+        lifts[#lifts + 1] = ride
+    end
+    TellQueue()
+    Changed()
+end
+
+function Summons:Refuse(ride, reason)
+    TellNo(ride, reason)
+    if members[ride.key] then
+        ride.over = true
+        Set(ride, "paid", "Cancelled")
+    else
+        Drop(ride)
+        TellQueue()
+        Changed()
+    end
+end
+
+-- What this request is to cost: your price, or the one they saw when it was
+-- lower a moment ago. Nil when they offer less than either.
+local function Fare(offered)
+    local price = Settings().price
+    if not offered or offered >= price then return price end
+    local till = prices[offered]
+    return till and GetTime() < till and offered or nil
+end
+
+-- who: { key, name, address, id, price, place, channel, sure, said, grouped }.
+-- sure: it can be nothing but a request; said: their words; grouped: they're in
+-- another group and will ask again. Without a price they take yours.
+function Summons:Request(net, who)
+    if self:IsClicker(who.key) then
+        -- One of yours says "inv".
+        if not members[who.key] then Call(who.address) end
+        return
+    end
+    local ride = self:Ride(who.key)
+    who.net = net.name
+    if ride and ride.state == "paid" then
+        Drop(ride)
+        ride = nil
+    end
+    if ride then
+        -- Asked again, or by a second way, which may hear more of the ride.
+        if who.id then ride.net, ride.id, ride.address = who.net, who.id, who.address end
+        ride.channel, ride.said = who.channel or ride.channel, who.said or ride.said
+        if who.grouped then
+            if ride.state == "invited" or ride.state == "asks" then Set(ride, "asks", IN_GROUP) end
+        elseif ride.state == "asks" then
+            local fare = Fare(who.price)
+            if not fare then return TellRide(ride, "Refuse", "price") end
+            ride.price = fare
+            Set(ride, "asks")
+            if open and who.sure then self:Accept(ride) end
+        elseif who.id then
+            TellRide(ride, "Accept", ride.state == "queued" and 60 * (ride.position or 1) or 0)
+            if ride.state ~= "queued" then TellRide(ride, "Stage", "invited") end
+        end
+        return
+    end
+    local late = self:Late()
+    if not open and not late then
+        if net.Refuse then net:Refuse(who, "closed") end
+        return
+    end
+    local fare = Fare(who.price)
+    if not fare or #rides >= EVERYONE then
+        if net.Refuse then net:Refuse(who, fare and "full" or "price") end
+        return
+    end
+    ride = { said = who.said, key = who.key, name = who.name, address = who.address, id = who.id, net = who.net,
+        channel = who.channel, place = who.place, price = fare, paid = 0, fails = 0, trades = 0,
+        state = "asks", at = GetTime(), late = late or nil }
+    table.insert(rides, ride)
+    asked = asked + 1
+    self:Note(("%s asks"):format(ride.name), "good")
+    if open and who.sure then self:Accept(ride) end
+    Changed()
+end
+
+-- They called it off.
+function Summons:Cancelled(net, key, id)
+    local ride = self:Ride(key)
+    if not ride or ride.net ~= net.name or ride.id ~= id or ride.state == "paid" then return end
+    if members[key] then
+        ride.over = true
+        Set(ride, "paid", "Cancelled")
+    else
+        Drop(ride)
+        TellQueue()
+        Changed()
+    end
+end
+
+local function Failed(ride, why)
+    ride.fails = ride.fails + 1
+    Set(ride, "waiting", why)
+    Summons:Note(("%s: %s"):format(ride.name, why:lower()), "bad")
+    TellRide(ride, "Stage", "failed")
+end
+
+-- Their game shows no summon although you saw it go out.
+function Summons:NoSummon(key)
+    local ride = self:Ride(key)
+    if ride and ride.state == "offered" then Failed(ride, "No summon arrived") end
+end
+
+-- Somebody of your group you want to summon, without a request.
+function Summons:AddMember(key)
+    local member = members[key]
+    if not member or self:Ride(key) then return end
+    rides[#rides + 1] = { key = key, name = member.name, address = member.name, net = "hand",
+        price = Settings().price, paid = 0, fails = 0, trades = 0, state = "waiting", at = GetTime(), inGroup = true }
+    Changed()
+end
+
+function Summons:Lift(key)
+    for _, lift in ipairs(lifts) do
+        if lift.key == key then return lift end
+    end
+end
+
+-- Puts a clicker of your group next in line for a summon, or takes that back.
+function Summons:LiftClicker(key)
+    local member, lift = members[key], self:Lift(key)
+    if lift then
+        if lift.state ~= "casting" then Drop(lift) end
+    elseif member then
+        lifts[#lifts + 1] = { key = key, name = member.name, address = member.name, net = "hand", clicker = true, greeted = true,
+            price = 0, paid = 0, fails = 0, trades = 0, state = "waiting", at = GetTime(), inGroup = true }
+    end
+    Draw()
+end
+
+-- One more summon for somebody who has had one, or came by themselves.
+function Summons:Again(ride)
+    ride.anyway, ride.walked = true, nil
+    Set(ride, "waiting")
+end
+
+function Summons:MarkPaid(ride)
+    ride.paid = ride.price
+    self:Thank(ride)
+end
+
+--------------------------------------------------------------------------------
+-- The ritual
+--------------------------------------------------------------------------------
+
+local function Shards()
+    local ok, count = pcall(C_Item.GetItemCount, SHARD)
+    return ok and Plain(count) or nil
+end
+
+function Summons:Casting() return cast and cast.ride end
+
+local function IsRitual(unit, spell) return Plain(unit) == "player" and Plain(spell) == RITUAL end
+
+local function Went(ride)
+    cast, ride.up = nil, nil
+    Set(ride, "offered")
+    Summons:Note(("%s summoned"):format(ride.name))
+    TellRide(ride, "Stage", "portal")
+end
+
+local function Broke(why)
+    local ride = cast.ride
+    cast = nil
+    if ride then Failed(ride, why) end
+end
+
+-- The ritual is over: a shard that is gone or a summon at the rider proves that
+-- it worked. Without either nobody clicked the portal, or you moved.
+local function Judge(last)
+    local ride = cast.ride
+    if not ride then cast = nil return end
+    local shards = Shards()
+    local member = members[ride.key]
+    local answer = member and Answered(member.unit)
+    if shards and cast.shards and shards < cast.shards or (answer == "up" or answer == "taken") and answer ~= cast.answer then
+        Went(ride)
+    elseif last then
+        Broke("No portal clicks")
+    end
+end
+
+-- The big button is about to cast at them.
+function Summons:Clicked(ride)
+    local member = members[ride.key]
+    cast = { ride = ride, clicked = GetTime(), shards = Shards(), answer = member and Answered(member.unit) }
+    local this = cast
+    C_Timer.After(NOT_CAST, function()
+        if cast == this and not this.started then Broke("Not cast") end
+    end)
+end
+
+local function Started()
+    local ride = cast.ride
+    if cast.started then return end
+    cast.started = true
+    if ride then
+        Set(ride, "casting")
+        TellRide(ride, "Stage", "summoning")
+        -- Once a ride: a second try after a failed one is no news to them.
+        if not ride.greeted then
+            ride.greeted = true
+            Whisper(ride.address, Summons:Fill(Settings().texts.greet, ride), true)
+        end
+    end
+end
+
+addon:On("UNIT_SPELLCAST_START", function(unit, id, spell)
+    if not IsRitual(unit, spell) then return end
+    -- Cast from an action bar: at whoever is targeted.
+    if not cast or cast.started then
+        cast = { ride = UnitExists("target") and Summons:Ride(Key(NameOf("target"))) or nil,
+            clicked = GetTime(), shards = Shards() }
+    end
+    cast.id = Plain(id)
+    Started()
+end)
+
+addon:On("UNIT_SPELLCAST_CHANNEL_START", function(unit, _, spell)
+    if not IsRitual(unit, spell) or not cast then return end
+    Started()
+    cast.channel = true
+    if cast.ride then Set(cast.ride, "casting", "Portal open") end
+end)
+
+local function Stopped(unit, _, spell)
+    if not cast or cast.ended or not IsRitual(unit, spell) then return end
+    if cast.channel then cast.broken = true else Broke("Not cast") end
+end
+addon:On("UNIT_SPELLCAST_FAILED", function(unit, id, spell)
+    -- A second press during the ritual fails as well and means nothing.
+    if cast and not cast.channel and (not cast.id or cast.id == Plain(id)) then Stopped(unit, id, spell) end
+end)
+addon:On("UNIT_SPELLCAST_INTERRUPTED", Stopped)
+
+addon:On("UNIT_SPELLCAST_CHANNEL_STOP", function(unit, _, spell)
+    if not cast or cast.ended or not IsRitual(unit, spell) then return end
+    cast.ended = GetTime()
+    if cast.broken then return Broke("Interrupted") end
+    local this = cast
+    Judge()
+    C_Timer.After(PROOF, function()
+        if cast == this then Judge(true) end
+    end)
+end)
+
+addon:On("BAG_UPDATE_DELAYED", function()
+    if cast and cast.ended then Judge() end
+end)
+
+--------------------------------------------------------------------------------
+-- The trade
+--------------------------------------------------------------------------------
+
+local function Count(fn)
+    local ok, value = pcall(fn)
+    return ok and tonumber(Plain(value)) or 0
+end
+
+-- Whether you put gold or an item in yourself: then it is no plain payment.
+local function Giving()
+    if Count(GetPlayerTradeMoney) > 0 then return true end
+    for i = 1, MAX_TRADABLE_ITEMS or 6 do
+        local name = GetTradePlayerItemInfo(i)
+        if name ~= nil then return true end
+    end
+    return false
+end
+
+local function ReadTrade()
+    if trade then trade.money, trade.giving = Count(GetTargetTradeMoney), Giving() end
+end
+local function TradeChanged()
+    ReadTrade()
+    Draw()
+end
+
+function Summons:Trade() return trade end
+
+function Summons:Due(ride) return math.max(0, ride.price - ride.paid) end
+
+addon:On("TRADE_SHOW", function()
+    local name = NameOf("NPC")
+    if not name then return end
+    trade = { key = name:lower(), ride = Summons:Ride(name:lower()), money = 0, mine = false,
+        purse = Count(GetMoney) }
+    -- Here all the same, however they came.
+    local ride = trade.ride
+    if ride and (ride.state == "waiting" or ride.state == "offered") then
+        Set(ride, "landed")
+        TellRide(ride, "Stage", "arrived")
+    end
+    if ride then ride.trades = math.max(ride.trades, 1) end
+    TradeChanged()
+end)
+for _, event in ipairs({ "TRADE_MONEY_CHANGED", "PLAYER_TRADE_MONEY", "TRADE_PLAYER_ITEM_CHANGED", "TRADE_UPDATE" }) do
+    addon:On(event, TradeChanged)
+end
+addon:On("TRADE_ACCEPT_UPDATE", function(mine, theirs)
+    if not trade then return end
+    trade.mine, trade.theirs = Plain(mine) == 1, Plain(theirs) == 1
+    TradeChanged()
+end)
+
+-- The game says "Trade complete" before or after the window closes.
+local function Complete()
+    local done = trade or lastTrade
+    if not done or done.complete or done.closed and GetTime() - done.closed > TRADE_DONE then return end
+    done.complete = true
+    local ride = done.ride
+    local money = done.money > 0 and done.money or Count(GetMoney) - done.purse
+    if not ride or money <= 0 then return end
+    ride.paid = ride.paid + money
+    if ride.paid >= ride.price then
+        Summons:Thank(ride)
+    else
+        Set(ride, ride.state, addon.PlainMoney(ride.paid) .. " of " .. addon.PlainMoney(ride.price))
+    end
+end
+
+addon:On("TRADE_CLOSED", function()
+    if not trade then return end
+    trade.closed = GetTime()
+    lastTrade, trade = trade, nil
+    -- That line may not come. Then both had accepted, and you have more gold.
+    local this = lastTrade
+    if this.mine and this.theirs then
+        C_Timer.After(1, function()
+            if this == lastTrade and Count(GetMoney) > this.purse then Complete() end
+        end)
+    end
+    if lastTrade.ride then lastTrade.ride.traded = GetTime() end
+    Draw()
+end)
+addon:On("UI_INFO_MESSAGE", function(_, text)
+    if Plain(text) == ERR_TRADE_COMPLETE then Complete() end
+end)
+
+-- A click opens it again, once it no longer opens by itself.
+function Summons:OpenTrade(ride)
+    local member = members[ride.key]
+    if not member or trade or InCombatLockdown() or not Near(member.unit) then return end
+    ride.trades, ride.traded = ride.trades + 1, GetTime()
+    pcall(InitiateTrade, member.unit)
+end
+
+function Summons:Thank(ride)
+    local settings = Settings()
+    settings.rides, settings.gold, settings.paid = settings.rides + 1, settings.gold + ride.paid, time()
+    served = served + 1
+    self:Note(("%s paid %s"):format(ride.name, addon.PlainMoney(ride.paid)), "money")
+    addon:Fire("SUMMONS_PAID", ride)
+    TellRide(ride, "Stage", "paid")
+    local tipped = ride.paid > ride.price and settings.texts.tip ~= ""
+    Whisper(ride.address, self:Fill(tipped and settings.texts.tip or settings.texts.thanks, ride), true)
+    if members[ride.key] then Set(ride, "paid") else
+        Drop(ride)
+        Changed()
+    end
+end
+
+--------------------------------------------------------------------------------
+-- What the next click does
+--------------------------------------------------------------------------------
+
+local function CanCast(ride)
+    local member = members[ride.key]
+    return ride.state == "waiting" and member and member.online and not ride.walked
+end
+
+-- { kind, ride, macro, leaving }: "summon" and "remove" are macros, "accept" takes
+-- the trade, "trade" and "invite" are plain clicks. Nil when there is nothing to do.
+-- A summon goes before the trade, for the ritual takes the time. Those who paid
+-- leave with the next summon, by its macro.
+function Summons:Next()
+    ReadTrade()
+    local busy = trade and trade.ride
+    local leaving, lines = {}, {}
+    if Leads() then
+        for _, ride in ipairs(rides) do
+            local member = ride.state == "paid" and members[ride.key]
+            local line = member and "/uninvite " .. member.name
+            if line and #table.concat(lines, "\n") + #line < 180 then
+                lines[#lines + 1] = line
+                leaving[#leaving + 1] = ride
+            end
+        end
+    end
+    -- The ritual runs while you trade. One that just failed waits for the trade, or
+    -- it would keep you from the money.
+    -- Clickers go first, for the others need them at the portal.
+    for _, list in ipairs(cast and {} or { lifts, rides }) do
+        for _, ride in ipairs(list) do
+            if CanCast(ride) and not (busy and ride.note) then
+                lines[#lines + 1] = "/target [@" .. members[ride.key].unit .. "]"
+                lines[#lines + 1] = "/cast " .. (C_Spell.GetSpellName(RITUAL) or "Ritual of Summoning")
+                return { kind = "summon", ride = ride, macro = table.concat(lines, "\n"), leaving = leaving }
+            end
+        end
+    end
+    if busy then
+        if busy.state ~= "paid" and not trade.giving and not trade.mine
+            and trade.money > 0 and trade.money >= self:Due(busy) then
+            return { kind = "accept", ride = busy }
+        end
+        return nil
+    end
+    for _, ride in ipairs(rides) do
+        if ride.state == "landed" and members[ride.key] and ride.trades >= TRADE_TRIES and Near(members[ride.key].unit) then
+            return { kind = "trade", ride = ride }
+        end
+    end
+    -- One who couldn't be invited is only asked again by your click in the list.
+    for _, ride in ipairs(rides) do
+        if ride.state == "asks" and not ride.note then return { kind = "invite", ride = ride } end
+    end
+    if leaving[1] then
+        return { kind = "remove", ride = leaving[1], macro = table.concat(lines, "\n"), leaving = leaving }
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Once a second, and when the group changes
+--------------------------------------------------------------------------------
+
+local function Left(ride)
+    if ride.state == "paid" then
+        TellRide(ride, "Stage", "done")
+    elseif ride.state == "landed" then
+        Summons:Note(ride.name .. " left without paying", "bad")
+    end
+    Drop(ride)
+end
+
+addon:On("GROUP_ROSTER_UPDATE", function()
+    ReadGroup()
+    for i = #rides, 1, -1 do
+        local ride = rides[i]
+        if members[ride.key] then
+            if ride.state == "invited" or ride.state == "queued" or ride.state == "asks" then Joined(ride) end
+        elseif ride.inGroup then
+            Left(ride)
+        end
+    end
+    for i = #lifts, 1, -1 do
+        if not members[lifts[i].key] then Drop(lifts[i]) end
+    end
+    Changed()
+end)
+
+addon:On("UNIT_CONNECTION", function()
+    ReadGroup()
+    Draw()
+end)
+
+-- What the game says about an invite.
+local ANSWERS = {}
+for name, note in pairs({ ERR_DECLINE_GROUP_S = "Declined", ERR_ALREADY_IN_GROUP_S = IN_GROUP,
+    ERR_BAD_PLAYER_NAME_S = "Not online" }) do
+    local text = _G[name]
+    if type(text) == "string" then
+        ANSWERS[#ANSWERS + 1] = { note = note,
+            pattern = "^" .. text:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"):gsub("%%%%s", "(.+)") .. "$" }
+    end
+end
+
+addon:On("CHAT_MSG_SYSTEM", function(text)
+    text = Plain(text)
+    if #rides == 0 or type(text) ~= "string" then return end
+    for _, answer in ipairs(ANSWERS) do
+        local ride = Summons:Ride(Key(text:match(answer.pattern)))
+        if ride and ride.state == "invited" then
+            if answer.note == IN_GROUP then TellRide(ride, "Grouped") else TellRide(ride, "Refuse", "busy") end
+            Set(ride, "asks", answer.note)
+            return
+        end
+    end
+end)
+
+local function LookAt(ride, now)
+    local member, age = members[ride.key], now - ride.at
+    if ride.state == "invited" and age > INVITE_LASTS then
+        TellRide(ride, "Refuse", "busy")
+        Set(ride, "asks", "No answer")
+    elseif ride.state == "asks" and age > ASKS_LAST then
+        Drop(ride)
+        Draw()
+    elseif ride.state == "asks" and ride.late and ride.id and not ride.told and not open and age > LATE_ANSWER then
+        -- Their addon gives up on it. An invite of yours still reaches them.
+        ride.told = true
+        TellRide(ride, "Refuse", "closed")
+        ride.id = nil
+    elseif not member then
+        return
+    elseif ride.clicker and ride.state ~= "casting" and Near(member.unit) then
+        Drop(ride)
+        Draw()
+    elseif ride.state == "waiting" then
+        -- Somebody who walked, or a summon of another Warlock's.
+        local walked = not ride.anyway and ride.fails == 0 and Near(member.unit) or nil
+        if walked ~= ride.walked then
+            ride.walked = walked
+            Draw()
+        end
+    elseif ride.state == "offered" then
+        local answer = Answered(member.unit)
+        if answer == "up" or answer == "taken" then ride.up = true end
+        if Near(member.unit) then
+            Set(ride, "landed")
+            TellRide(ride, "Stage", "arrived")
+        elseif answer == "refused" and (ride.up or age > NEW_ANSWER) then
+            Failed(ride, "Summon declined")
+        elseif age > OFFER_LASTS then
+            Failed(ride, "Summon expired")
+        end
+    elseif ride.state == "landed" and ride.trades < TRADE_TRIES and age >= TRADE_AFTER
+        and now - (ride.traded or -TRADE_AGAIN) >= TRADE_AGAIN then
+        Summons:OpenTrade(ride)
+    end
+end
+
+-- Those in line move up; one you had to invite again waits for your click.
+local function FillSeats()
+    if not Leads() then return end
+    for _, ride in ipairs(rides) do
+        if ride.state == "queued" and Summons:Seats() > 0 then
+            Invite(ride)
+            TellQueue()
+        end
+    end
+end
+
+local function Tick()
+    if addon.db then
+        local now = GetTime()
+        for i = #rides, 1, -1 do
+            if rides[i] then LookAt(rides[i], now) end
+        end
+        for i = #lifts, 1, -1 do
+            if lifts[i] then LookAt(lifts[i], now) end
+        end
+        FillSeats()
+        if port and port.over and now - port.at > PORT_OVER then
+            port = nil
+            Draw()
+        end
+        Tell("Tick", now)
+        addon:Fire("SUMMONS_TICK")
+        for key, driver in pairs(drivers) do
+            if now - driver.heard > GONE then drivers[key] = nil end
+        end
+    end
+    C_Timer.After(1, Tick)
+end
+
+--------------------------------------------------------------------------------
+-- The others who sell
+--------------------------------------------------------------------------------
+
+function Summons:Driver(net, driver)
+    driver.net, driver.heard = net.name, GetTime()
+    local known = drivers[driver.key]
+    -- Two nets may hear the same person; the last word counts.
+    drivers[driver.key] = driver
+    if not known or known.price ~= driver.price or known.state ~= driver.state or known.place ~= driver.place then
+        Draw()
+    end
+end
+
+function Summons:DriverGone(key)
+    if drivers[key] then
+        drivers[key] = nil
+        Draw()
+    end
+end
+
+-- Whether a driver at this place, and there on the map, is at yours. One right
+-- beside you may call it by the zone and you by the spot.
+function Summons:IsHere(place, map, x, y)
+    if place:lower() == self:Place():lower() then return true end
+    if Settings().place or not x or not y then return false end
+    local myMap, myX, myY = self:Position()
+    return myX ~= nil and myMap == map and math.abs(myX - x) < BESIDE and math.abs(myY - y) < BESIDE
+end
+
+-- Those at other places, or with all everybody, by place: the open ones first,
+-- then the cheapest.
+function Summons:Drivers(all)
+    local out = {}
+    for _, driver in pairs(drivers) do
+        if all or not self:IsHere(driver.place, driver.map, driver.x, driver.y) then out[#out + 1] = driver end
+    end
+    table.sort(out, function(a, b)
+        if a.place ~= b.place then return a.place < b.place end
+        if (a.state == "open") ~= (b.state == "open") then return a.state == "open" end
+        if a.price ~= b.price then return a.price < b.price end
+        return a.name < b.name
+    end)
+    return out
+end
+
+-- Asks a driver by a whisper that addons take for a request and people do too.
+function Summons:PortWait(driver)
+    return math.max(0, math.ceil((portAsked[driver.key] or -ASK_AGAIN) + ASK_AGAIN - GetTime()))
+end
+
+function Summons:WhisperPort(driver)
+    if self:PortWait(driver) > 0 then return end
+    if Whisper(driver.address, "summon " .. driver.place) then portAsked[driver.key] = GetTime() end
+end
+
+-- Books a summon to where a driver stands, through the addon they use.
+function Summons:Book(driver)
+    if port and not port.over or IsInGroup() then return end
+    local net = nets[driver.net]
+    if not (net and net.Book) then return self:WhisperPort(driver) end
+    port = { key = driver.key, name = driver.name, address = driver.address, place = driver.place, price = driver.price,
+        net = net, state = "asked", at = GetTime() }
+    net:Book(port)
+    Draw()
+end
+
+function Summons:Unbook()
+    if not port or port.over then return end
+    if port.net.Unbook then port.net:Unbook(port) end
+    self:PortNews("over", "Cancelled")
+end
+
+-- state: "asked", "taken", "queued", "invited", "casting", "portal", "here" or
+-- "over"; note: what else to say.
+function Summons:PortNews(state, note)
+    if not port or port.over then return end
+    port.state, port.note, port.at, port.over = state, note, GetTime(), state == "over" or nil
+    Draw()
+end
+
+function Summons:Port() return port end
+
+-- The driver you booked invites you.
+addon:On("PARTY_INVITE_REQUEST", function(name)
+    if not port or port.over or Key(name) ~= port.key or IsInGroup() then return end
+    if pcall(AcceptGroup) then
+        pcall(StaticPopup_Hide, "PARTY_INVITE")
+        Summons:PortNews("invited", "Joined")
+    end
+end)
+
+--------------------------------------------------------------------------------
+-- Over a /reload
+--------------------------------------------------------------------------------
+
+addon:On("PLAYER_LOGOUT", function()
+    Settings().kept = (open or #rides > 0)
+        and { guid = UnitGUID("player"), at = time(), open = open, busy = busy, rides = rides } or nil
+end)
+
+addon:Listen("LOGIN", function()
+    local kept = Settings().kept
+    Settings().kept, Settings().auto = nil, nil
+    Settings().price = math.max(Settings().price, Summons.LOWEST)
+    C_Timer.After(1, Tick)
+    if not kept or kept.guid ~= UnitGUID("player") or time() - kept.at > RELOAD or Summons:Blocked() then return end
+    ReadGroup()
+    for _, ride in ipairs(kept.rides or {}) do
+        -- A ritual doesn't outlast it, and the game's clock runs on.
+        if ride.state == "casting" then ride.state = "waiting" end
+        if (members[ride.key] or not ride.inGroup) and not Summons:IsClicker(ride.key) then rides[#rides + 1] = ride end
+    end
+    if kept.open then Summons:Open() end
+    if kept.busy then Summons:SetBusy(true) end
+    Draw()
+end)

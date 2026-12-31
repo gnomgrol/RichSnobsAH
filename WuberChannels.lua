@@ -32,10 +32,14 @@
 -- see Told. Written for Wuber 3.0.2 and checked with 4.2.0, its
 -- Net/Channels.lua, Net/ChannelSlots.lua, Net/Base.lua, Drive/Net.lua and
 -- Drive/AutoReply.lua.
+--
+-- Without Wuber nothing is joined, replaced or said here: SummonsWuber.lua does
+-- that. What is kept of the channels, riders and rides for the panel is the
+-- same, with Wuber.stand (Wuber.lua) in the place of Wuber.
 
 local _, addon = ...
 local Wuber = addon.Wuber
-local Ask, Plain, Reloaded = Wuber.Ask, Wuber.Plain, Wuber.Reloaded
+local Ask, Plain, Reloaded, Source = Wuber.Ask, Wuber.Plain, Wuber.Reloaded, Wuber.Source
 
 local TRY_EVERY = 5    -- seconds between two tries to join a channel
 local TRY_AFTER = 300  -- the same for one channel
@@ -120,7 +124,11 @@ local function Info(key)
     return channels[key]
 end
 
-local function Extra() return addon.db.wuber.extra end
+-- Without Wuber there is no channel of its own that others could be extra to.
+local function Extra() return Wuber.stand ~= nil or addon.db.wuber.extra end
+
+-- Its list of channels: Name(i), indexOf(name) and refuses(name).
+local function Walk() return net and net.channels or Wuber.stand and Wuber.stand.channels end
 
 --------------------------------------------------------------------------------
 -- What Wuber gets to see
@@ -161,6 +169,7 @@ end
 
 -- Whether Wuber speaks on this channel, wants it or tests it now.
 local function IsWubers(key)
+    if not net then return true end
     local ok, wubers = Unhidden(InUse, key)
     return not ok or wubers
 end
@@ -428,6 +437,7 @@ end
 
 -- Whether you're marked as busy by your own button; nil when that can't be done.
 function Wuber:Busy()
+    if self.stand then return addon.Summons:IsBusy() end
     if canBusy then return busy end
 end
 
@@ -443,6 +453,11 @@ local function TellBusy()
 end
 
 function Wuber:SetBusy(on)
+    if self.stand then
+        addon.Summons:SetBusy(on)
+        self:Update()
+        return
+    end
     busy = canBusy and on
     TellBusy()
 end
@@ -602,9 +617,6 @@ local function Install()
         for _, name in ipairs(kept) do held[name:lower()] = name end
     end
     addon.db.wuber.held = nil
-    kept = addon.db.wuber.onChannels
-    if Reloaded(kept) then HearAgain(kept) end
-    addon.db.wuber.onChannels = nil
 end
 
 --------------------------------------------------------------------------------
@@ -613,7 +625,9 @@ end
 
 -- The game refuses to let go of a channel in combat and in instances.
 local function CanLeave()
-    return not InCombatLockdown() and not (net.base.leaveShut and net.base.leaveShut())
+    if InCombatLockdown() then return false end
+    if not net then return not IsInInstance() end
+    return not (net.base.leaveShut and net.base.leaveShut())
 end
 
 local function Drop(key)
@@ -663,7 +677,7 @@ end
 
 -- When it last turned you away on any of your logins, by the clock; 0 for never.
 local function RefusedAt(key)
-    local state = Ask("Mod", "Net.Channels").state
+    local state = net and Ask("Mod", "Net.Channels").state
     state = type(state) == "function" and state()
     local wubers = type(state) == "table" and type(state.refused) == "table" and tonumber(state.refused[key]) or 0
     return math.max(addon.db.wuber.refused[key] or 0, wubers)
@@ -884,7 +898,8 @@ local function From(key)
 end
 
 addon:On("CHAT_MSG_ADDON", function(prefix, text, kind, sender, _, _, index, name)
-    if not net or Plain(prefix) ~= _G.Wuber.PREFIX then return end
+    local channelsOf = Walk()
+    if not channelsOf or Plain(prefix) ~= Source().PREFIX then return end
     kind, text, sender, name = Plain(kind), Plain(text), Plain(sender), Plain(name)
     if not text or not sender then return end
     local who, now = Ask("Key", sender), GetTime()
@@ -901,7 +916,11 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, kind, sender, _, _, index, nam
     if kind ~= "CHANNEL" then return end
     if not name or name == "" then name = select(2, GetChannelName(Plain(index) or 0)) end
     local key = name and name:lower() or ""
-    if key:find("^" .. STOP) then key = STOP elseif not raw.isName(key) then return end
+    if key:find("^" .. STOP) then
+        key = STOP
+    elseif not (net and raw.isName(key) or not net and channelsOf.indexOf(key)) then
+        return
+    end
     local data = Info(key)
     if text:find("^[DX]~") then
         data.lines[#data.lines + 1] = { who = who, at = now }
@@ -914,7 +933,7 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, kind, sender, _, _, index, nam
     data.players[who], data.heard = now, now
     if text:find("^D~") then data.drivers[who] = now end
     if text:find("^Q~") then
-        local drivers = _G.Wuber.drivers
+        local drivers = Source().drivers
         if not (type(drivers) == "table" and drivers[who]) then data.asks[who] = now end
         data.asked = now
         if held[key] and word and not word.closed then due[key] = true end
@@ -934,39 +953,51 @@ end
 
 local rides, paidAt -- how many were in Wuber's log at the last look, and when the last was paid
 
+-- One more rider paid; nil for one whose name isn't known.
+local function CountRide(key)
+    local tally, waits = addon.db.wuber.tally[Extra() and "with" or "without"], addon.db.wuber.waits
+    local standings = addon.db.wuber.standings
+    tally.riders = tally.riders + 1
+    waits[#waits + 1], waits.now = waits.now, 0
+    if #waits > WAITS then table.remove(waits, 1) end
+    local request = key and requests[key]
+    local standing = standings[request and request.standing or Wuber.standing]
+    if standing then standing.riders = standing.riders + 1 end
+    if request and request.key then
+        From(request.key).rides = From(request.key).rides + 1
+        local origin = addon.db.wuber.origin
+        origin.own = origin.own + (request.extra and 0 or 1)
+        origin.extra = origin.extra + (request.extra and 1 or 0)
+    end
+end
+
+-- One more second in which riders could book you.
+local function CountTime()
+    local state, waits = Wuber.mine and Wuber.mine.state, addon.db.wuber.waits
+    if Wuber:Busy() or state ~= "open" and state ~= "busy" then return end
+    local tally = addon.db.wuber.tally[Extra() and "with" or "without"]
+    tally.seconds, waits.now = tally.seconds + 1, waits.now + 1
+    local standing = addon.db.wuber.standings[Wuber.standing]
+    if standing then standing.seconds = standing.seconds + 1 end
+end
+
 local function Tally()
     local drive = type(WuberDB) == "table" and WuberDB.drive
     local log = type(drive) == "table" and type(drive.log) == "table" and drive.log.rides
     local count = type(log) == "table" and #log or 0
-    local tally, waits = addon.db.wuber.tally[Extra() and "with" or "without"], addon.db.wuber.waits
-    local standings = addon.db.wuber.standings
     local first, last = rides and rides + 1 or count + 1, count > 0 and tonumber(tostring(log[count]):match("^%d+")) or 0
     -- A log that is full loses its first line for every new one.
     if rides == count and last > (paidAt or last) then first = count end
     for i = first, count do
-        tally.riders = tally.riders + 1
-        waits[#waits + 1], waits.now = waits.now, 0
-        if #waits > WAITS then table.remove(waits, 1) end
         -- When, copper, the rider and more.
         local rider = tostring(log[i]):match("^%d+,%d+,([^,]+)")
-        local request = rider and requests[Ask("Key", rider) or ""]
-        local standing = standings[request and request.standing or Wuber.standing]
-        if standing then standing.riders = standing.riders + 1 end
-        if request and request.key then
-            From(request.key).rides = From(request.key).rides + 1
-            local origin = addon.db.wuber.origin
-            origin.own = origin.own + (request.extra and 0 or 1)
-            origin.extra = origin.extra + (request.extra and 1 or 0)
-        end
+        CountRide(rider and Ask("Key", rider))
     end
     rides, paidAt = count, last
-    local state = Wuber.mine and Wuber.mine.state
-    if not busy and (state == "open" or state == "busy") then
-        tally.seconds, waits.now = tally.seconds + 1, waits.now + 1
-        local standing = standings[Wuber.standing]
-        if standing then standing.seconds = standing.seconds + 1 end
-    end
+    CountTime()
 end
+
+addon:Listen("SUMMONS_PAID", function(ride) CountRide(ride.key) end)
 
 --------------------------------------------------------------------------------
 -- For the panel
@@ -986,22 +1017,31 @@ local function OldFor(key, now)
     return since and not (word and word.closed) and now - since or nil
 end
 
--- The channels around the one you speak on: { name, word, state, stuck, trying,
--- tries, tried, old, players, asks, requests, rides }, state being "speaking",
--- "in", "full" or "out", old see OldFor. A stuck one can't be tried again before
--- you log in anew. Nil when Wuber's channels can't be changed.
+-- The channels around the one you speak on, or without Wuber the first of its
+-- list: { name, word, state, stuck, trying,
+-- tries, tried, old, echoed, players, asks, requests, rides }, state being "speaking",
+-- "in", "full" or "out", old see OldFor, echoed how long ago your words came back from there. A stuck one can't be tried again before
+-- you log in anew. Nil when Wuber's channels can't be changed. Second, how many
+-- players are active on those you're in, each counted once.
 function Wuber:Channels()
-    if not net then return nil end
-    local here, now = net.channels.indexOf(_G.Wuber.CHANNEL) or 1, GetTime()
+    local walk, stand, now = Walk(), self.stand, GetTime()
+    if not walk then return nil end
+    local here = net and walk.indexOf(_G.Wuber.CHANNEL) or 1
     local list, out = List(), {}
+    local everyone, active = {}, 0
     local first = math.max(1, here + 2 - SHOWN)
     for i = first, first + SHOWN - 1 do
-        local name = net.channels.Name(i)
+        local name = walk.Name(i)
         local key = name:lower()
         local data = Info(key)
         local players, asks = 0, 0
         for player, at in pairs(data.players) do
-            if now - at > ORIGIN then data.players[player] = nil elseif now - at <= HEARD then players = players + 1 end
+            if now - at > ORIGIN then
+                data.players[player] = nil
+            elseif now - at <= HEARD then
+                players = players + 1
+                if list[key] and not everyone[player] then everyone[player], active = true, active + 1 end
+            end
         end
         for player, at in pairs(data.asks) do
             if now - at > HEARD then data.asks[player] = nil else asks = asks + 1 end
@@ -1009,8 +1049,9 @@ function Wuber:Channels()
         local state = "out"
         if list[key] then
             local speaks = i == here or data.echoed and now - data.echoed < SPOKEN
+            if stand then speaks = walk.Speaks(i) end
             state = not closedAt and speaks and "speaking" or "in"
-        elseif list[key] == false or data.full or net.channels.refuses(name) then
+        elseif list[key] == false or data.full or walk.refuses(name) then
             state = "full"
         end
         local from, refusedAt = addon.db.wuber.from[key], RefusedAt(key)
@@ -1019,35 +1060,36 @@ function Wuber:Channels()
             word = Wuber.ChannelWord(name) or name,
             state = state,
             stuck = list[key] == false,
-            trying = try ~= nil and try.key == key,
+            trying = try ~= nil and try.key == key or stand ~= nil and walk.Trying(i),
             tries = data.tries,
             tried = data.last or refusedAt > 0 and now - (time() - refusedAt) or nil,
             old = state == "speaking" and OldFor(key, now) or nil,
+            echoed = list[key] and data.echoed and now - data.echoed or nil,
             players = players,
             asks = asks,
             requests = from and from.requests or 0,
             rides = from and from.rides or 0,
         }
     end
-    return out
+    return out, active
 end
 
 -- The channels a driver was heard on in the last minutes, as words in Wuber's
 -- order, and the one their own Wuber names as theirs, which it also does in a
 -- whisper and for a channel you aren't in. All Stops are one.
 function Wuber:ChannelsOf(key)
-    local found, out, now = {}, {}, GetTime()
-    if not net then return out end
+    local walk, found, out, now = Walk(), {}, {}, GetTime()
+    if not walk then return out end
     for name, data in pairs(channels) do
         local at = key == Wuber.Me() and data.echoed or data.drivers[key]
         if at and now - at < LISTED then
-            local place = name ~= STOP and net.channels.indexOf(name)
+            local place = name ~= STOP and walk.indexOf(name)
             found[#found + 1] = { word = Wuber.ChannelWord(name) or "Stop", at = place or math.huge }
         end
     end
-    local driver = key ~= Wuber.Me() and _G.Wuber.drivers[key]
+    local driver = key ~= Wuber.Me() and Source().drivers[key]
     local own = driver and not driver.told and tonumber(driver.speaksOn)
-    local word = own and Wuber.ChannelWord(net.channels.Name(own) or "")
+    local word = own and Wuber.ChannelWord(walk.Name(own) or "")
     for _, channel in ipairs(found) do
         if channel.at == own then word = nil end
     end
@@ -1149,7 +1191,7 @@ end
 -- Whether the game lets you leave a channel now; if not, "combat" or "instance".
 function Wuber:CanLeaveChannels()
     if InCombatLockdown() then return false, "combat" end
-    if net and not CanLeave() then return false, "instance" end
+    if Walk() and not CanLeave() then return false, "instance" end
     return true
 end
 
@@ -1220,7 +1262,7 @@ end
 -- Only the first until enough riders came. Riders come independently of each
 -- other, so the waits are spread like those for the next raindrop.
 function Wuber:Wait()
-    if not net then return nil end
+    if not Walk() then return nil end
     local waits, sum = addon.db.wuber.waits, 0
     for _, wait in ipairs(waits) do sum = sum + wait end
     if #waits < LEAST_WAITS or sum == 0 then return waits.now end
@@ -1262,6 +1304,11 @@ local function Tick()
     end
 end
 
+local function TickAlone()
+    if select(2, List()) > 0 and GetTime() - loadedAt >= SETTLE then CheckAsked(GetTime()) end
+    CountTime()
+end
+
 -- Closing ends a busy of your own, so one you forgot costs no riders the next time.
 local function EndBusy()
     if busy and GetTime() - loadedAt >= SETTLE and not Ask("Drive.Selling") then Wuber:SetBusy(false) end
@@ -1276,12 +1323,14 @@ addon:Listen("LOGIN", function()
     InstallBusy()
     Install()
     if canBusy then C_Timer.NewTicker(1, EndBusy) end
-    if net then C_Timer.NewTicker(1, Tick) end
+    if net then C_Timer.NewTicker(1, Tick) elseif not addon.Summons:Blocked() then C_Timer.NewTicker(1, TickAlone) end
+    if Reloaded(addon.db.wuber.onChannels) then HearAgain(addon.db.wuber.onChannels) end
+    addon.db.wuber.onChannels = nil
 end)
 addon:On("PLAYER_LOGOUT", function()
     addon.db.wuber.busy = busy and { guid = UnitGUID("player"), at = time() } or nil
     if canBusy then addon.db.wuber.sent.at = time() end
-    if net then
+    if Walk() then
         local heard = Heard()
         heard.guid, heard.at = UnitGUID("player"), time()
         addon.db.wuber.onChannels = heard

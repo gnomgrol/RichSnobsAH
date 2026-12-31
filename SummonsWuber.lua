@@ -1,0 +1,756 @@
+-- Riders who use Wuber, and the drivers it shows you. Wuber was given up on
+-- 31 December 2026 with version 4.2.0, so what its copies say to each other
+-- stays as it is for as long as people keep them. None of its code is here.
+--
+-- Its messages are a letter, the number 1 and fields, with "~" between them,
+-- under the game's prefix WUBER:
+--
+--   on its channels, where everybody hears them:
+--     D  a driver's offer, see Offer below for the fields; said again every
+--        5 minutes and whenever it changes
+--     X  the driver stopped
+--     Q  somebody asks who is there; field 8 is the question's number
+--   whispered:
+--     Q, D  the same between two
+--     R  a rider wants a summon: number, place, price, tier, rides, version
+--     A  yes: number, price, seconds until the invite
+--     N  no: number, reason
+--     P  number, place in line, seconds
+--     S  number, how far the ride is
+--     C  the rider calls it off: number
+--     V  "nosummon", number: no summon arrived
+--   both ways:
+--     W  a rider wants to a place where no driver is: place, price, side,
+--        minutes it lasts; price 0 calls it off
+--
+-- As a rider you send R and C yourself (Book), and hear A, N, P and S.
+--
+-- What the panel (Wuber.lua, WuberChannels.lua) reads of Wuber while that is
+-- loaded it gets from here without it, see stand.
+--
+-- The channels are WuberRideA, WuberLiftA and so on, with H for the Horde. A
+-- channel takes only so many players. Riders sit in the first two that let them
+-- in, so being in more of them reaches more riders: you join all twelve, as far
+-- as the game's 20 channels go. One that turned you away stays in the game's list
+-- and takes a place until you log out, so each is tried once a login, those that
+-- turned you away lately last. The others are kept until you log out as well,
+-- also while you don't sell. A character that has sold before joins them by
+-- itself after login, any other Warlock while the window is open.
+
+local _, addon = ...
+local Summons = addon.Summons
+local Plain, Key, Person = Summons.Plain, Summons.Key, Summons.Person
+
+local PREFIX = "WUBER"
+local SPEAKS = "4.2.0"       -- the version whose messages these are
+local WORDS = { "Ride", "Lift", "Road", "Trip", "Fare", "Route", "Wheel", "Lane", "Mile", "Path", "Hop", "Way" }
+local MOST = 255             -- bytes of a message
+
+local SETTLE = 10            -- seconds after login until the game's list of channels is right
+local TRY_EVERY = 5          -- seconds between two tries to join a channel
+local ANSWER = 4             -- seconds the game has to answer one
+local SPARE = 1              -- of the game's 20 channels, left for you
+local LATELY = 10800         -- seconds a channel that turned you away is tried after the others
+
+local AGAIN = 300            -- seconds until your offer is said again on a channel, a tenth more or less
+local GAP = 5                -- seconds between two offers on the same channel
+local CHANNEL_GAP = 2        -- seconds between two messages on any channel
+local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send
+local THROTTLED = 10         -- seconds without a message once the game refused one
+local ASKED_AGAIN = 10       -- seconds in which a rider gets the same offer only once
+local NEW_RIDERS = 6         -- riders you answer in ANSWERS_IN seconds who ask a whole channel
+local ANSWERS_IN = 60
+local FEW = 3                -- drivers who answer such a question between them
+local LOOK_AGAIN = 300       -- seconds until you ask a channel who is there once more
+local GONE = 660             -- seconds without a word until riders forget a driver
+local LOCKED = 2             -- seconds until a message goes again that the game took from no addon
+local BOOK_AGAIN = 8         -- seconds until you ask a driver once more who hasn't answered
+local BOOK_LASTS = 20        -- seconds a driver has to answer
+local BOOK_SILENT = 900      -- seconds without a word after which a booking is over
+
+-- The kinds of server as one letter; drivers of another kind can't summon you.
+local TYPES = { ["EU-PvE"] = "A", ["EU-PvP"] = "B", ["EU-RP"] = "C", ["EU-RPPvP"] = "D", ["EU-HC"] = "E",
+    ["US-PvE"] = "F", ["US-PvP"] = "G", ["US-RP"] = "H", ["US-RPPvP"] = "I", ["US-HC"] = "J" }
+local AGREE = 3              -- drivers of your server who have to name the same kind
+
+local net = {}
+local side                   -- "A" or "H"
+local warlock = false        -- whether you are one
+local names = {}             -- [i] = the channel's name
+local index = {}             -- [the name in lower case] = i
+local said = {}              -- [i] = { at, what, wait }: your last offer there
+local heard = {}             -- [i] = { [driver key] = when they said they're open there }
+local refused = {}           -- [i] = true: turned you away since you logged in
+local try                    -- the channel being joined: { i, at }
+local lastTry, loadedAt = -TRY_EVERY, 0
+local outbox = {}            -- messages to go: { text, kind, to, about }
+local tokens, tokensAt = BURST, 0
+local quietTill, lastOnChannel = 0, -CHANNEL_GAP
+local answered = {}          -- [rider key] = { at, what }: your last offer to them
+local newRiders = {}         -- when you answered riders who asked a whole channel
+local looked = {}            -- [i] = when you asked this channel who is there
+local server                 -- your server's number
+local kinds = {}             -- [driver key] = the kind they say your server is
+local seen = {}              -- [i] = when your own offer last came back from there, since you opened
+local counts = { sent = 0, looking = 0 } -- since you opened: offers sent, riders who asked who is there
+local lookers = {}           -- [their key] = true; a rider's Wuber asks again and again
+local wishes = {}            -- [rider key] = { place, price, till }
+local stand = { PREFIX = PREFIX, drivers = {}, Drive = {}, DriverList = {}, channels = {} }
+
+--------------------------------------------------------------------------------
+-- Sending
+--------------------------------------------------------------------------------
+
+local function Clean(value)
+    return (tostring(value == nil and "" or value):gsub("[~|%c]", ""))
+end
+
+local function Message(kind, ...)
+    local parts = { kind, "1" }
+    for i = 1, select("#", ...) do parts[#parts + 1] = Clean((select(i, ...))) end
+    return table.concat(parts, "~"):sub(1, MOST)
+end
+
+-- about: a message still waiting with the same word is replaced by this one.
+local function Send(text, kind, to, about, first)
+    for i, other in ipairs(outbox) do
+        if about and other.about == about then
+            other.text = text
+            return
+        end
+    end
+    table.insert(outbox, first and 1 or #outbox + 1, { text = text, kind = kind, to = to, about = about })
+end
+
+local function Whisper(address, about, ...)
+    Send(Message(...), "WHISPER", address, about and about .. ":" .. (Key(address) or ""))
+end
+
+-- [i] = the number the game gave the channel, while you're in it.
+local function Joined()
+    local out, count = {}, 0
+    local list = { GetChannelList() }
+    local listed = {}
+    for at = 1, #list, 3 do
+        local name, off = Plain(list[at + 1]), Plain(list[at + 2])
+        count = count + 1
+        local i = type(name) == "string" and index[name:lower()]
+        if i then
+            listed[i] = true
+            if not off then out[i] = Plain(list[at]) end
+        end
+    end
+    return out, count, listed
+end
+
+local function Flush(now)
+    tokens = math.min(BURST, tokens + (now - tokensAt) * PER_SECOND)
+    tokensAt = now
+    if now < quietTill then return end
+    local joined
+    local i = 1
+    while outbox[i] and tokens >= 1 do
+        local message = outbox[i]
+        local to, wait = message.to, false
+        if message.kind == "CHANNEL" then
+            joined = joined or Joined()
+            to = joined[message.to]
+            wait = to ~= nil and now - lastOnChannel < CHANNEL_GAP
+        end
+        if wait then
+            i = i + 1
+        else
+            table.remove(outbox, i)
+            if to then
+                local ok, result = pcall(C_ChatInfo.SendAddonMessage, PREFIX, message.text, message.kind, tostring(to))
+                result = ok and Plain(result)
+                if result == 3 or result == 8 or result == 11 then
+                    -- Too many at once, or none in this fight: it goes again later.
+                    table.insert(outbox, i, message)
+                    quietTill = now + (result == 11 and LOCKED or THROTTLED)
+                    return
+                end
+                tokens = tokens - 1
+                if message.kind == "CHANNEL" then
+                    lastOnChannel = now
+                    if message.about then counts.sent = counts.sent + 1 end
+                end
+            end
+        end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- Your offer
+--------------------------------------------------------------------------------
+
+-- The kind of your server as a letter, once Wuber told it or enough drivers of
+-- the same server did.
+local function Kind()
+    local known = server and addon.db.summons.kinds[server]
+    if known then return known end
+    local count, pick = {}, nil
+    for _, kind in pairs(kinds) do
+        count[kind] = (count[kind] or 0) + 1
+        if not pick or count[kind] > count[pick] then pick = kind end
+    end
+    if not pick or count[pick] < AGREE then return nil end
+    for kind, much in pairs(count) do
+        if kind ~= pick and much * 2 >= count[pick] then return nil end
+    end
+    return pick
+end
+
+-- The first of its channels you're in: riders take it for your own one.
+local function Home()
+    local joined = Joined()
+    for i = 1, #WORDS do
+        if joined[i] then return i end
+    end
+end
+
+-- The fields: 1 place, 2 to 4 where on the map, 5 price, 6 what, 7 state,
+-- 8 how many clickers, 9 free seats, 10 side, 11 version, 13 riders in line,
+-- 14 whether you hear others, 15 realm, 16 whether you may be passed on, 22 your
+-- summons, 27 your own channel, 29 and 32 the kind of server, alone and with its
+-- number. Second: what makes it another offer.
+local function Offer()
+    local place, price = Summons:Place(), addon.db.summons.price
+    local map, x, y = Summons:Position()
+    -- A full group is no reason to look closed: riders are in line until a seat is free.
+    local seats = Summons:Seats()
+    if seats == 0 then seats = nil end
+    local kind, state = Kind(), Summons:IsBusy() and "busy" or "open"
+    local text = Message("D", place, map, x and math.floor(x * 1000 + 0.5), y and math.floor(y * 1000 + 0.5), price,
+        "summon", state, 3, seats, side, SPEAKS, "", 0, "1", (Plain(GetRealmName()) or ""):gsub("[^%w ]", ""), "1",
+        "", "", "", "", "", addon.db.summons.rides > 0 and addon.db.summons.rides or "", "", "", "", "", Home(),
+        "", kind, "", "", kind and kind .. server)
+    return text, table.concat({ place, price, seats or "", state }, "~")
+end
+
+local function Spread() return AGAIN * (0.9 + math.random() * 0.2) end
+
+-- Says your offer where it is due: new, or long ago.
+local function Advertise(now)
+    if now - lastOnChannel < CHANNEL_GAP then return end
+    for _, message in ipairs(outbox) do
+        if message.kind == "CHANNEL" then return end
+    end
+    local text, what = Offer()
+    local due, oldest
+    for i in pairs((Joined())) do
+        local last = said[i]
+        local since = last and now - last.at or math.huge
+        if since >= GAP and (not last or last.what ~= what or since >= last.wait) and (not oldest or since > oldest
+            or since == oldest and i < due) then
+            due, oldest = i, since
+        end
+    end
+    if due then
+        said[due] = { at = now, what = what, wait = Spread() }
+        Send(text, "CHANNEL", due, "D" .. due)
+    end
+end
+
+-- What of your offer gets through: the channels you're in, live = those your
+-- offer came back from lately, sent, looking, seen = when the last one came back,
+-- next = seconds until the next one goes out.
+function net:Live()
+    local now, out = GetTime(), { joined = 0, live = 0, sent = counts.sent, looking = counts.looking }
+    for i in pairs((Joined())) do
+        out.joined = out.joined + 1
+        local at, last = seen[i], said[i]
+        if at and now - at < AGAIN * 2 then
+            out.live, out.seen = out.live + 1, math.max(out.seen or 0, at)
+        end
+        local wait = last and math.max(0, last.wait - (now - last.at)) or 0
+        out.next = math.min(out.next or wait, wait)
+    end
+    return out
+end
+
+-- Riders waiting for a driver: [place in lower case] = { place, count, price },
+-- price being the most one of them pays.
+function net:Wishes()
+    local out, now = {}, GetTime()
+    for key, wish in pairs(wishes) do
+        if now > wish.till then
+            wishes[key] = nil
+        else
+            local at = wish.place:lower()
+            local place = out[at] or { place = wish.place, count = 0, price = 0 }
+            out[at], place.count, place.price = place, place.count + 1, math.max(place.price, wish.price)
+        end
+    end
+    return out
+end
+
+local function Answer(address)
+    local key, now = Key(address), GetTime()
+    if not key or not Summons:IsOpen() then return end
+    local text, what = Offer()
+    local last = answered[key]
+    if last and last.what == what and now - last.at < ASKED_AGAIN then return end
+    answered[key] = { at = now, what = what }
+    Send(text, "WHISPER", address, "D:" .. key)
+end
+
+-- A rider asks everybody on a channel. Three drivers are enough for them, so
+-- with more on it chance decides who answers.
+local function AskedByAll(address, i)
+    local now, others = GetTime(), 0
+    while newRiders[1] and now - newRiders[1] >= ANSWERS_IN do table.remove(newRiders, 1) end
+    if #newRiders >= NEW_RIDERS then return end
+    for _, at in pairs(heard[i] or {}) do
+        if now - at < AGAIN * 2 then others = others + 1 end
+    end
+    if others >= FEW and math.random() > FEW / (others + 1) then return end
+    newRiders[#newRiders + 1] = now
+    Answer(address)
+end
+
+--------------------------------------------------------------------------------
+-- The channels
+--------------------------------------------------------------------------------
+
+local function JoinNext(now)
+    if try and now - try.at > ANSWER then
+        refused[try.i] = not Joined()[try.i] or nil
+        try = nil
+    end
+    if try or now - lastTry < TRY_EVERY or now - loadedAt < SETTLE or InCombatLockdown() then return end
+    local _, count, listed = Joined()
+    if count == 0 or count >= 20 - SPARE then return end
+    local lately, pick = addon.db.wuber.refused, nil
+    for i = 1, #WORDS do
+        if not listed[i] and not refused[i] then
+            if time() - (lately[names[i]:lower()] or 0) > LATELY then
+                pick = i
+                break
+            end
+            pick = pick or i
+        end
+    end
+    if not pick then return end
+    try, lastTry = { i = pick, at = now }, now
+    JoinTemporaryChannel(names[pick])
+    local name = names[pick]
+    C_Timer.After(1, function()
+        if ChatFrame_RemoveChannel then pcall(ChatFrame_RemoveChannel, DEFAULT_CHAT_FRAME, name) end
+    end)
+end
+
+addon:On("CHAT_MSG_CHANNEL_NOTICE", function(kind, _, _, text, _, _, _, _, base)
+    local name = Plain(base)
+    if type(name) ~= "string" or name == "" then name = (Plain(text) or ""):gsub("^%d+%.%s*", "") end
+    local i = index[name:lower()]
+    if not i then return end
+    kind = Plain(kind)
+    if kind == "YOU_JOINED" or kind == "YOU_CHANGED" then
+        refused[i], addon.db.wuber.refused[name:lower()] = nil, nil
+    elseif kind == "NOT_ALLOWED_IN_CHANNEL" or kind == "BANNED" or kind == "WRONG_PASSWORD" then
+        refused[i], addon.db.wuber.refused[name:lower()] = true, time()
+    elseif kind ~= "YOU_LEFT" then
+        return
+    end
+    if try and try.i == i then try = nil end
+    said[i] = nil
+    addon:Fire("SUMMONS")
+end)
+
+-- Your place in its channels: how many you're in, how many turned you away.
+function net:Channels()
+    local count, full = 0, 0
+    local joined, _, listed = Joined()
+    for i = 1, #WORDS do
+        if joined[i] then count = count + 1 elseif listed[i] or refused[i] then full = full + 1 end
+    end
+    return count, full
+end
+
+--------------------------------------------------------------------------------
+-- Hearing
+--------------------------------------------------------------------------------
+
+local STATES = { open = true, busy = true, paused = true }
+
+local function HeardOffer(address, key, fields, i)
+    local price, hour = tonumber(fields[5]) or 0, fields[33] == "1"
+    local kind, number = (fields[32] or ""):match("^(%u)(%d+)$")
+    local here = number and tonumber(number) == server
+    if here then kinds[key] = kind end
+    local mine, theirs = Kind(), fields[29] or ""
+    if mine and theirs ~= "" and theirs ~= mine and not here then return end
+    if (fields[10] == "A" or fields[10] == "H") and fields[10] ~= side
+        or price < (hour and 1 or Summons.LOWEST) or (fields[1] or "") == "" then
+        return
+    end
+    local state = STATES[fields[7]] and fields[7] or "paused"
+    if i then
+        heard[i] = heard[i] or {}
+        heard[i][key] = state == "open" and GetTime() or nil
+    end
+    local name, place, before = Person(address), fields[1], stand.drivers[key]
+    local map, x, y = tonumber(fields[2]), (tonumber(fields[3]) or 0) / 1000, (tonumber(fields[4]) or 0) / 1000
+    local queue, ahead = tonumber(fields[13]) or 0, tonumber(fields[28]) or 0
+    stand.drivers[key] = { key = key, name = name, addr = address, dest = place, map = map, x = x, y = y, price = price,
+        state = state, queue = queue, ahead = ahead, seats = tonumber(fields[9]), wuberHour = hour, heard = GetTime(),
+        avgSummon = tonumber(fields[21]), rank = tonumber(fields[22]), speaksOn = tonumber(fields[27]),
+        ver = fields[11] ~= "" and fields[11] or nil,
+        prices = addon.Wuber.Remember(before and before.prices, { price = price, dest = place, wuberHour = hour }) }
+    Summons:Driver(net, { key = key, name = name, address = address, place = place, price = price, state = state,
+        map = map, x = x, y = y, riders = queue + ahead, channel = WORDS[tonumber(fields[27]) or i or 0] })
+end
+
+-- A rider waits for a driver to a place. One at yours hears your offer.
+local function HeardWish(address, key, fields)
+    local place, price = fields[1] or "", tonumber(fields[2]) or 0
+    if place == "" or fields[3] ~= side then return end
+    if price <= 0 then
+        wishes[key] = nil
+        return
+    end
+    local minutes = math.max(1, math.min(30, tonumber(fields[4]) or 1))
+    wishes[key] = { place = place, price = price, till = GetTime() + minutes * 60 }
+    if Summons:IsHere(place) then Answer(address) end
+end
+
+local NO = { busy = "Busy", full = "Full", closed = "Closed", price = "Price changed", hold = "Try again soon",
+    group = "Requires no group" }
+local STEPS = { invited = "invited", summoning = "casting", portal = "portal", waiting = "portal", arrived = "here" }
+
+-- What the driver you booked says.
+local function HeardBooking(kind, fields, address)
+    local port = Summons:Port()
+    if kind == "A" then
+        local price = tonumber(fields[2]) or port.price
+        if price > port.price then
+            Whisper(address, nil, "C", port.id)
+            return Summons:PortNews("over", "Now " .. addon.PlainMoney(price))
+        end
+        port.price = price
+        if port.state == "asked" or port.state == "queued" then Summons:PortNews("taken") end
+    elseif kind == "N" then
+        if port.state == "asked" or port.state == "taken" or port.state == "queued" or port.state == "invited" then
+            Summons:PortNews("over", NO[fields[2]] or "Declined")
+        end
+    elseif kind == "P" then
+        Summons:PortNews("queued", "#" .. (tonumber(fields[2]) or 1))
+    elseif fields[2] == "paid" or fields[2] == "done" then
+        Summons:PortNews("over", "Done")
+    elseif fields[2] == "failed" then
+        Summons:PortNews("invited", "Summon failed")
+    elseif STEPS[fields[2]] then
+        Summons:PortNews(STEPS[fields[2]])
+    end
+end
+
+local function Heard(kind, fields, address, key, i)
+    if kind == "D" then
+        HeardOffer(address, key, fields, i)
+    elseif kind == "X" then
+        for _, there in pairs(heard) do there[key] = nil end
+        stand.drivers[key] = nil
+        Summons:DriverGone(key)
+    elseif kind == "Q" then
+        if i then
+            -- Drivers ask as well, but they hear you on the channel.
+            if not heard[i] or not heard[i][key] then
+                if Summons:IsOpen() and not lookers[key] then
+                    lookers[key], counts.looking = true, counts.looking + 1
+                    Summons:Note("Rider looking")
+                end
+                AskedByAll(address, i)
+            end
+        else
+            Answer(address)
+        end
+    elseif kind == "W" then
+        HeardWish(address, key, fields)
+    elseif i then
+        return
+    elseif kind == "A" or kind == "N" or kind == "P" or kind == "S" then
+        local port = Summons:Port()
+        if port and not port.over and port.key == key and port.id == fields[1] then HeardBooking(kind, fields, address) end
+    elseif kind == "R" then
+        if not (fields[1] or ""):match("^%a%a%a%a%a%a$") then return end
+        -- "g": they sit in another group and ask again once they left it.
+        local grouped = fields[9] == "g"
+        if grouped and not Summons:Ride(key) then return end
+        Summons:Request(net, { key = key, name = Person(address), address = address, id = fields[1], place = fields[2],
+            price = tonumber(fields[3]), sure = true, grouped = grouped })
+    elseif kind == "C" then
+        Summons:Cancelled(net, key, fields[1])
+    elseif kind == "V" and fields[1] == "nosummon" then
+        Summons:NoSummon(key)
+    end
+end
+
+addon:On("CHAT_MSG_ADDON", function(prefix, text, way, sender, _, _, _, channel)
+    if Plain(prefix) ~= PREFIX or not side or Summons:Blocked() then return end
+    text, way, sender = Plain(text), Plain(way), Plain(sender)
+    if type(text) ~= "string" or type(sender) ~= "string" then return end
+    local key = Key(sender)
+    if not key then return end
+    local i
+    if way == "CHANNEL" then
+        channel = Plain(channel)
+        i = type(channel) == "string" and index[channel:lower()]
+        if not i then return end
+    elseif way ~= "WHISPER" then
+        return
+    end
+    if key == Key(Summons.NameOf("player")) then
+        -- What you say on a channel comes back to you, which proves that it got there.
+        if i and Summons:IsOpen() and text:sub(1, 4) == "D~1~" then
+            seen[i] = GetTime()
+            Summons:Note("Offer live on", nil, WORDS[i])
+        end
+        return
+    end
+    local fields = { strsplit("~", text) }
+    local kind, version = fields[1], tonumber(fields[2])
+    if version ~= 1 then return end
+    table.remove(fields, 1)
+    table.remove(fields, 1)
+    Heard(kind, fields, sender, key, i)
+end)
+
+--------------------------------------------------------------------------------
+-- What Summons.lua calls
+--------------------------------------------------------------------------------
+
+-- Asks who is there, on each channel once in a while; the answers come by
+-- whisper. While you look at the drivers without selling, two channels do.
+function net:Look()
+    local now = GetTime()
+    for i in pairs((Joined())) do
+        if now - (looked[i] or -LOOK_AGAIN) >= LOOK_AGAIN then
+            looked[i] = now
+            Send(Message("Q", "", "", "", "", "", "", SPEAKS, ("%04x"):format(math.random(0, 65535))), "CHANNEL", i, "Q" .. i)
+        end
+    end
+end
+
+function net:Open()
+    addon.db.summons.sells[UnitGUID("player")] = true
+    wipe(said)
+    wipe(answered)
+    wipe(seen)
+    counts.sent, counts.looking, lookers = 0, 0, {}
+end
+
+function net:Close()
+    for i = #outbox, 1, -1 do
+        if outbox[i].kind == "CHANNEL" then table.remove(outbox, i) end
+    end
+    for i in pairs((Joined())) do
+        if said[i] then Send(Message("X"), "CHANNEL", i) end
+    end
+    wipe(said)
+    wipe(seen)
+end
+
+-- You as a rider. The number is six letters, the tier and rides those of one who
+-- hasn't used Wuber.
+function net:Book(port)
+    port.id = ""
+    for _ = 1, 6 do port.id = port.id .. string.char(math.random(97, 122)) end
+    port.askedAt = GetTime()
+    Whisper(port.address, nil, "R", port.id, port.place, port.price, 0, 0, SPEAKS)
+end
+
+function net:Unbook(port) Whisper(port.address, nil, "C", port.id) end
+
+local function LookAtBooking(now)
+    local port = Summons:Port()
+    if not port or port.over or port.net ~= net then return end
+    local age = now - port.at
+    if port.state == "asked" and age > BOOK_LASTS then
+        Whisper(port.address, nil, "C", port.id)
+        Summons:PortNews("over", "No answer")
+    elseif port.state == "asked" and not port.again and age > BOOK_AGAIN then
+        port.again = true
+        Whisper(port.address, nil, "R", port.id, port.place, port.price, 0, 0, SPEAKS)
+    elseif age > BOOK_SILENT then
+        Summons:PortNews("over", "No answer")
+    end
+end
+
+function net:Accept(ride, seconds)
+    if ride.id then Whisper(ride.address, "A", "A", ride.id, ride.price, seconds) end
+end
+
+function net:Refuse(ride, reason)
+    if ride.id then Whisper(ride.address, "N", "N", ride.id, reason) end
+end
+
+function net:Queue(ride, position)
+    if ride.id then Whisper(ride.address, "P", "P", ride.id, position, position * 60) end
+end
+
+function net:Stage(ride, stage)
+    if ride.id then Whisper(ride.address, "S", "S", ride.id, stage) end
+end
+
+function net:Tick(now)
+    if not side or Summons:Blocked() then return end
+    if addon.db.summons.sells[UnitGUID("player")] or Summons.looking and (warlock or self:Channels() < 2) then
+        JoinNext(now)
+    end
+    if Summons.looking then self:Look() end
+    if Summons:IsOpen() then Advertise(now) end
+    LookAtBooking(now)
+    Flush(now)
+    for key, last in pairs(answered) do
+        if now - last.at > ASKED_AGAIN then answered[key] = nil end
+    end
+end
+
+--------------------------------------------------------------------------------
+-- What the panel reads, by Wuber's names
+--------------------------------------------------------------------------------
+
+stand.Key = Key
+
+function stand.Settings()
+    local settings = addon.db.summons
+    return { drive = Summons:IsOpen(), price = settings.price, dest = settings.place }
+end
+
+function stand.DestHere() return Summons:Here() end
+
+-- One spelling for a place; the rides counted so far are kept under it.
+function stand.NormPlace(name)
+    return strtrim((name:lower():gsub("['`\226\128\153]", ""):gsub("%W+", " ")))
+end
+
+function stand.StandsHere(driver) return Summons:IsHere(driver.dest, driver.map, driver.x, driver.y) end
+
+function stand.DriversSorted()
+    local out, now = {}, GetTime()
+    for key, driver in pairs(stand.drivers) do
+        if now - driver.heard > GONE then
+            stand.drivers[key] = nil
+        else
+            -- Riders sort a driver who went down at the old price for a while.
+            driver.orderPrice = not driver.wuberHour and driver.prices and addon.Wuber.SortedAt(driver.prices) or nil
+            out[#out + 1] = driver
+        end
+    end
+    return out
+end
+
+-- Your offer as riders hear it.
+function stand.Drive.NetBeacon()
+    if not Summons:IsOpen() or net:Channels() == 0 then return nil end
+    local seats = Summons:Seats()
+    return { dest = Summons:Place(), price = addon.db.summons.price, state = Summons:IsBusy() and "busy" or "open",
+        queue = 0, ahead = 0, seats = seats > 0 and seats or nil }
+end
+
+function stand.Drive.RankCount() return addon.db.summons.rides end
+function stand.Drive.IsCrewKey(key) return Summons:IsHelper(key) end
+function stand.Drive.Find(name) return Summons:Ride(Key(name)) end
+
+function stand.Drive.Roster()
+    local out = {}
+    for _, ride in ipairs(Summons:Rides()) do
+        if ride.inGroup then out[#out + 1] = { key = ride.key, name = ride.name, class = Summons:ClassOf(ride.key) } end
+    end
+    return out
+end
+
+function stand.DriverList.PlaceSummary()
+    local out, by = {}, {}
+    local function Add(name, state)
+        local key = stand.NormPlace(name)
+        local place = by[key]
+        if not place then
+            place = { place = name, drivers = 0, open = 0, busy = 0, waiting = 0, bountyRiders = 0, prices = {} }
+            by[key], out[#out + 1] = place, place
+        end
+        place.drivers = place.drivers + 1
+        if state ~= "paused" then place[state] = place[state] + 1 end
+        return place
+    end
+    for _, driver in ipairs(stand.DriversSorted()) do
+        local place = Add(driver.dest, driver.state)
+        place.waiting = place.waiting + driver.queue + driver.ahead
+        if driver.state ~= "paused" and not driver.wuberHour then place.prices[#place.prices + 1] = driver.price end
+    end
+    local mine = stand.Drive.NetBeacon()
+    if mine then Add(mine.dest, mine.state).mine = true end
+    for _, wish in pairs(net:Wishes()) do
+        local key = stand.NormPlace(wish.place)
+        if not by[key] then
+            by[key] = { place = wish.place, drivers = 0, open = 0, busy = 0, waiting = 0, bountyRiders = 0, prices = {} }
+            out[#out + 1] = by[key]
+        end
+        by[key].bountyRiders = by[key].bountyRiders + wish.count
+    end
+    for _, place in ipairs(out) do
+        local prices = place.prices
+        table.sort(prices)
+        place.lo, place.mid, place.hi = prices[1], prices[math.ceil(#prices / 2)], prices[#prices]
+    end
+    return out
+end
+
+-- WuberRideA2 comes after WuberWayA, the last of the twelve.
+function stand.channels.Name(i)
+    local round = math.floor((i - 1) / #WORDS)
+    return "Wuber" .. WORDS[(i - 1) % #WORDS + 1] .. side .. (round > 0 and round + 1 or "")
+end
+
+function stand.channels.indexOf(name) return index[name:lower()] end
+function stand.channels.refuses(name) return refused[index[name:lower()]] == true end
+function stand.channels.Speaks(i) return Summons:IsOpen() and said[i] ~= nil end
+function stand.channels.Trying(i) return try ~= nil and try.i == i end
+
+--------------------------------------------------------------------------------
+
+-- While Wuber is on, what you set there is taken over: your price, your texts,
+-- whether you sell and the kind of your server.
+local function Import()
+    local settings, wuber = addon.db.summons, _G.Wuber
+    local saved = type(WuberDB) == "table" and WuberDB or {}
+    local known, kind = pcall(function() return wuber.RulesetSure() end)
+    if known and TYPES[kind] and server then settings.kinds[server] = TYPES[kind] end
+    local char = type(saved.chars) == "table" and saved.chars[Key(Summons.NameOf("player")) or ""]
+    if type(char) == "table" and (tonumber(char.price) or 0) >= Summons.LOWEST then settings.price = char.price end
+    if type(char) == "table" and char.drive then settings.sells[UnitGUID("player")] = true end
+    local texts = type(saved.drive) == "table" and saved.drive.templates
+    for _, name in ipairs({ "greet", "thanks", "tip" }) do
+        local text = type(texts) == "table" and texts[name]
+        if type(text) == "string" and text ~= "" then settings.texts[name] = text end
+    end
+end
+
+addon:Listen("LOGIN", function()
+    server = tonumber((Plain(UnitGUID("player")) or ""):match("^Player%-(%d+)%-"))
+    if Summons:Blocked() then
+        C_Timer.After(SETTLE, Import)
+        return
+    end
+    side = UnitFactionGroup("player") == "Horde" and "H" or "A"
+    warlock = select(2, UnitClass("player")) == "WARLOCK"
+    for i, word in ipairs(WORDS) do
+        names[i] = "Wuber" .. word .. side
+        index[names[i]:lower()] = i
+    end
+    loadedAt, tokensAt = GetTime(), GetTime()
+    addon.Wuber.stand = stand
+    C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
+    -- The chat says nothing of joining and leaving them.
+    local AddFilter = ChatFrameUtil and ChatFrameUtil.AddMessageEventFilter or ChatFrame_AddMessageEventFilter
+    if AddFilter then
+        AddFilter("CHAT_MSG_CHANNEL_NOTICE", function(_, _, _, _, _, _, _, _, _, _, base)
+            base = Plain(base)
+            return type(base) == "string" and index[base:lower()] ~= nil
+        end)
+    end
+end)
+
+Summons:AddNet("wuber", net)
+Summons.Wuber = net

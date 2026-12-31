@@ -7,6 +7,10 @@
 -- you paused, and counts how many rides the drivers do, here and at all other
 -- places. The panel for it docks to Wuber's own window (UI\WuberPanel.lua).
 --
+-- Without Wuber all of it goes on: SummonsWuber.lua hears the drivers itself
+-- and puts a table in Wuber.stand that has what is read here under Wuber's own
+-- names. The panel is then at the summons window.
+--
 -- Nothing of Wuber's is changed here, only in WuberChannels.lua. It is read
 -- through its one global table (drivers, places and your own listing) and its
 -- saved settings (WuberDB), and the price is set with its /wuber price
@@ -30,6 +34,7 @@ local Wuber = {
     elsewhere = 0,  -- how many drivers Wuber knows at other places
     returns = nil,  -- names of places where being open again gets you shown as paused
     returnsUntil = nil, -- when that ends
+    stand = nil,    -- what stands in for Wuber when it isn't loaded (SummonsWuber.lua)
 }
 addon.Wuber = Wuber
 
@@ -81,10 +86,14 @@ local function Plain(value)
     return value
 end
 
+-- Wuber's global table, or what stands in for it.
+local function Source() return Wuber.stand or _G.Wuber end
+
 -- Wuber's key for you: your whole name in lower case. The game gives the
 -- surname as a second value: UnitName("player") is "Ana", "Smith".
 local function Me()
-    local key = type(_G.Wuber) == "table" and _G.Wuber.myKey
+    local source = Source()
+    local key = type(source) == "table" and source.myKey
     if type(key) == "string" and key ~= "?" then return key end
     local first, surname = UnitName("player")
     first, surname = Plain(first) or "", Plain(surname) or ""
@@ -92,6 +101,7 @@ local function Me()
 end
 
 local function Settings()
+    if Wuber.stand then return Wuber.stand.Settings() end
     local chars = type(WuberDB) == "table" and WuberDB.chars
     return type(chars) == "table" and chars[Me()] or nil
 end
@@ -108,7 +118,7 @@ end
 -- Calls a function of Wuber's by its path, as in Ask("Drive.NetBeacon").
 -- Nil when Wuber isn't there, has no such function or it fails.
 local function Ask(path, ...)
-    local at = _G.Wuber
+    local at = Source()
     for part in path:gmatch("[^.]+") do
         if type(at) ~= "table" then return nil end
         at = at[part]
@@ -121,7 +131,7 @@ end
 local function Reloaded(kept) return kept and kept.guid == UnitGUID("player") and time() - kept.at < RELOAD end
 
 -- For WuberChannels.lua.
-Wuber.Plain, Wuber.Me, Wuber.Ask, Wuber.Reloaded = Plain, Me, Ask, Reloaded
+Wuber.Plain, Wuber.Me, Wuber.Ask, Wuber.Reloaded, Wuber.Source = Plain, Me, Ask, Reloaded, Source
 
 --------------------------------------------------------------------------------
 -- What riders remember of you
@@ -183,11 +193,11 @@ local function SayPrice(r, price, place, now)
     r.place, r.at = place, now
 end
 
--- said: your listing as Wuber tells it to riders. WUBER HOUR's price is kept
--- apart from your usual one, which waits until the hour is over.
-function Wuber:HearPrice(said)
-    local record, now = Record(), time()
-    local r = record.price
+-- What riders remember of a driver's prices, r, after one more message; nil for
+-- the first. WUBER HOUR's price is kept apart from the usual one, which waits
+-- until the hour is over.
+function Wuber.Remember(r, said)
+    local now = time()
     if r and now - r.at > PRICE_KEEP then r = nil end
     if said.wuberHour then
         if r then r.at = now end
@@ -196,7 +206,16 @@ function Wuber:HearPrice(said)
     else
         r = { price = said.price, place = said.dest, since = now, at = now, calm = true }
     end
-    record.price = r
+    return r
+end
+
+-- The price they sort such a driver at now.
+function Wuber.SortedAt(r) return (StandsAt(r, time())) end
+
+-- said: your listing as Wuber tells it to riders.
+function Wuber:HearPrice(said)
+    local record = Record()
+    record.price = Wuber.Remember(record.price, said)
 end
 
 -- The price riders sort you at when you ask this one, and when this one counts.
@@ -220,7 +239,7 @@ local function Spot(name)
     if place.kind == "zone" then
         local _, cornerX, cornerY = Ask("WorldPos", place.mapID, 0, 0)
         reach = continent and cornerX and math.sqrt((cornerX - x) ^ 2 + (cornerY - y) ^ 2) or PLACE_ZONE
-        for _, town in ipairs(continent and {} or _G.Wuber.PLACES or {}) do
+        for _, town in ipairs(continent and {} or Source().PLACES or {}) do
             if town.zone == place.name and not continent then continent, x, y = Ask("PlaceWorld", town) end
         end
     end
@@ -523,7 +542,7 @@ end
 
 -- Once Wuber has read the same messages, so its list has the place and price.
 local function CountHeard()
-    local drivers = _G.Wuber.drivers
+    local drivers = Source().drivers
     for key, count in pairs(counts) do
         local driver = type(drivers) == "table" and drivers[key]
         if driver and driver.price and (driver.dest or "") ~= "" and not Ask("Drive.IsCrewKey", key) then
@@ -550,7 +569,7 @@ local function Forget()
 end
 
 addon:On("CHAT_MSG_ADDON", function(prefix, text, _, sender, _, _, index, name)
-    if not traffic or type(_G.Wuber) ~= "table" or Plain(prefix) ~= _G.Wuber.PREFIX then return end
+    if not traffic or type(Source()) ~= "table" or Plain(prefix) ~= Source().PREFIX then return end
     text, sender, name = Plain(text), Plain(sender), Plain(name)
     local what = text and sender and text:match("^([DX])~")
     if not what then return end
@@ -822,7 +841,7 @@ end
 
 -- Whether Wuber is there to be read.
 function Wuber:Available()
-    return type(_G.Wuber) == "table" and type(_G.Wuber.DriversSorted) == "function"
+    return type(Source()) == "table" and type(Source().DriversSorted) == "function"
 end
 
 function Wuber:Update()
@@ -838,7 +857,7 @@ function Wuber:Update()
             local known = Track(driver)
             local dest = (driver.dest or ""):lower()
             if here[dest] == nil then here[dest] = Ask("GoesTo", driver.dest, place) == true end
-            if here[dest] then
+            if here[dest] or Ask("StandsHere", driver) then
                 local row = Row(driver, known)
                 rows[#rows + 1] = row
                 waiting = waiting + row.riders
@@ -857,9 +876,12 @@ function Wuber:Update()
     table.sort(rows, Before)
 
     -- Prices are only compared among drivers in WUBER HOUR, or among the others.
-    local hour, low = mine ~= nil and mine.hour, nil
+    local hour, low, theirs = mine ~= nil and mine.hour, nil, nil
     for _, row in ipairs(rows) do
-        if row.state == "open" and row.hour == hour then low = math.min(low or row.order, row.order) end
+        if row.state == "open" and row.hour == hour then
+            low = math.min(low or row.order, row.order)
+            if not row.mine then theirs = math.min(theirs or row.order, row.order) end
+        end
     end
     local limit, sharing, ahead = low and ShareLimit(low), 0, nil
     for _, row in ipairs(rows) do
@@ -880,6 +902,8 @@ function Wuber:Update()
 
     self.rows, self.place, self.mine, self.lowest = rows, place, mine, lowest
     self.limit, self.sharing, self.ahead = limit, sharing, ahead
+    -- What you can ask and still share riders with them, in full steps of 5s.
+    self.share = theirs and math.floor(ShareLimit(theirs) / 500) * 500 or nil
     self.waiting, self.elsewhere = waiting, elsewhere
     self.standing = Standing(rows, mine)
     CheckUndercut()
@@ -894,9 +918,13 @@ function Wuber:Match(price)
     local settings = Settings()
     price = price or self.lowest and self.lowest.price
     if not settings or not price or price == settings.price then return end
-    SlashCmdList.WUBER("price " .. addon.UI.PlainMoney(price):gsub(" ", ""))
-    if settings.price ~= price then
-        addon:Print("Wuber didn't take the price " .. addon.Money(price, true) .. ".")
+    if self.stand then
+        addon.Summons:SetPrice(price)
+    else
+        SlashCmdList.WUBER("price " .. addon.UI.PlainMoney(price):gsub(" ", ""))
+        if settings.price ~= price then
+            addon:Print("Wuber didn't take the price " .. addon.Money(price, true) .. ".")
+        end
     end
     self:Update()
 end
@@ -922,7 +950,7 @@ local function Sells(row) return STATE_ORDER[row.state] ~= nil and not row.hour 
 -- game takes no whisper from an addon in a fight.
 function Wuber:AskBlock(row)
     local mine = self.mine
-    if not mine or not Sells(mine) then return "you're not open" end
+    if not mine or not Sells(mine) then return "not advertising" end
     if row.hour then return "in WUBER HOUR" end
     if not Sells(row) then return "paused" end
     if Silver(row.price) >= Silver(mine.price) then return "not cheaper than you" end
@@ -997,6 +1025,10 @@ end
 
 -- Seconds since your last paid ride, from Wuber's log; nil without one.
 function Wuber:SinceLastRide()
+    if self.stand then
+        local paid = addon.db.summons.paid
+        return paid and math.max(0, time() - paid)
+    end
     local drive = type(WuberDB) == "table" and WuberDB.drive
     local rides = type(drive) == "table" and type(drive.log) == "table" and drive.log.rides
     local last = type(rides) == "table" and rides[#rides]
@@ -1095,6 +1127,7 @@ end
 -- turned off, or while someone of your crew with Wuber is in the group and not
 -- AFK, who is marked as your own account or a Warlock who can summon.
 local function ListedAFK()
+    if Wuber.stand then return false end
     local options = Ask("Drive.opts")
     if type(options) == "table" and options.autoPause == false then return true end
     local drive = _G.Wuber.Drive
@@ -1144,7 +1177,7 @@ local function CheckAFK()
         warned = false
     elseif alerts and not warned and not afk and not ListedAFK() then
         warned = true
-        Alert(("AFK in %d s: Wuber will pause you. Press a key."):format(math.floor(left)), AFK_SOUND)
+        Alert(("AFK in %d s"):format(math.floor(left)), AFK_SOUND)
     end
 end
 

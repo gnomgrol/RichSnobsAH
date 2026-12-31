@@ -105,6 +105,21 @@ local function Defaults()
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
+        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {},
+            texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", thanks = "ty!", tip = "" } },
+                           -- selling summons without Wuber (Summons.lua): price, copper;
+                           -- clickers[place in lower case] = their names; rides and gold: how
+                           -- many paid and how much, copper; log = the paid rides, and
+                           -- hours[hours since 1970] = the seconds you advertised in it, see
+                           -- SummonsIncome.lua; kinds[server number] = the letter of
+                           -- its kind, for SummonsWuber.lua; sells[GUID] = true: has sold, so
+                           -- joins the channels at login; texts: what you post and whisper, ""
+                           -- for nothing, tip when they paid more than you asked;
+                           -- also: place = where you summon to, nil for where you stand; post =
+                           -- the chat channel you post in; spot = where you moved the window,
+                           -- tab = the page it shows, small = whether only its left half does;
+                           -- paid = when the last rider paid, closed = when you last stopped;
+                           -- shown = whether it was open; kept = the riders, over a /reload only
         -- lastFullScan = time() of the last whole-house snapshot, for its cooldown
         -- window = where you moved the window, away from the auction house
         -- auctionTab = true when the auction house last closed on this addon's tab

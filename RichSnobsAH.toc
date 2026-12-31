@@ -28,6 +28,10 @@ Vendor.lua
 Sales.lua
 Wuber.lua
 WuberChannels.lua
+Summons.lua
+SummonsWuber.lua
+SummonsChat.lua
+SummonsIncome.lua
 UI\Widgets.lua
 UI\ListPane.lua
 UI\QueuePane.lua
@@ -44,4 +48,8 @@ UI\DisenchantBagsPane.lua
 UI\Window.lua
 UI\Tooltip.lua
 UI\WuberPanel.lua
+UI\Flat.lua
+UI\SummonsPages.lua
+UI\SummonsMap.lua
+UI\SummonsWindow.lua
 UI\Minimap.lua

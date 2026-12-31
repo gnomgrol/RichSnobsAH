@@ -483,6 +483,7 @@ StaticPopupDialogs.RICHSNOBSAH_PROMPT = {
     OnShow = function(dialog, data)
         data = data or dialog.data
         local box = DialogEditBox(dialog)
+        box:SetMaxLetters(data and data.letters or 64)
         box:SetText(data and data.default or "")
         box:HighlightText()
         box:SetFocus()
@@ -512,8 +513,9 @@ StaticPopupDialogs.RICHSNOBSAH_CONFIRM = {
     end,
 }
 
-function addon:Prompt(text, default, onAccept)
-    StaticPopup_Show("RICHSNOBSAH_PROMPT", text, nil, { default = default, onAccept = onAccept })
+-- letters: the most the text may have, 64 without it.
+function addon:Prompt(text, default, onAccept, letters)
+    StaticPopup_Show("RICHSNOBSAH_PROMPT", text, nil, { default = default, onAccept = onAccept, letters = letters })
 end
 
 function addon:Confirm(text, onAccept)
