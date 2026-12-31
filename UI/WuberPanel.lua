@@ -172,8 +172,8 @@ local function StateText()
         return "Paused by Wuber: away, or crew or shards short", RED
     end
     if mine.state == "busy" then
-        if mine.lastRide then return "Your last ride: nobody new can book you", RED end
-        return "You're busy: only riders who pick you come", RED
+        if mine.lastRide then return "Closing: no new riders", RED end
+        return "Busy: direct requests only", RED
     end
     if mine.state ~= "open" then return "Not listed: crew short or no summoning spot", RED end
     if mine.shares then
@@ -185,7 +185,7 @@ local function StateText()
         if others == 0 then return "Riders get you first", GREEN end
         return ("You share riders evenly with %d %s"):format(others, others == 1 and "other" or "others"), GREEN
     end
-    if mine.seats == 0 then return "Your group is full: free drivers go first", WHITE end
+    if mine.seats == 0 then return "Group full: other drivers go first", WHITE end
     if mine.riders > 0 then return "Free drivers go first while you have riders", WHITE end
     if Wuber.limit and mine.order > Wuber.limit then
         return "Cheaper drivers get riders first", RED
@@ -330,7 +330,7 @@ local function OnChipEnter(chip)
     GameTooltip:AddLine(data.trying and "Joining" or state[1], unpack(data.trying and WHITE or state[2]))
     if data.players > 0 then Line("Active players", tostring(data.players)) end
     if data.asks > 0 then Line("Riders looking", tostring(data.asks)) end
-    if data.old and data.old >= OLD then Line("Old status still shown", Clock(data.old)) end
+    if data.old and data.old >= OLD then Line("Your status outdated", Clock(data.old)) end
     if data.requests > 0 then Line("Requests received", tostring(data.requests)) end
     if data.rides > 0 then Line("Rides done", tostring(data.rides)) end
     if data.tried and not data.trying and data.state ~= "speaking" and data.state ~= "in" then
@@ -491,22 +491,23 @@ local function OnWaitEnter(frame)
     if Wuber.Wait then now, average, every, rare = Wuber:Wait() end
     if not now then return end
     GameTooltip:SetOwner(frame, "ANCHOR_RIGHT")
-    GameTooltip:SetText("Waiting for riders")
-    Line("Open since the last ride", Clock(now))
-    if not average then
-        GameTooltip:AddLine("Compared once a few more riders paid", 0.7, 0.7, 0.7)
-    else
-        Line("Average between rides", Clock(average))
-        local r, g, b = unpack(rare and RED or WHITE)
-        GameTooltip:AddLine(rare and "Unusual: chance alone brings one as long less than once in 5 h"
-            or ("Normal: chance alone brings one as long about every %d min"):format(math.max(1, math.floor(every / 60 + 0.5))),
-            r, g, b, true)
+    GameTooltip:SetText("Wait time")
+    Line("Open since last ride", Clock(now))
+    if average then
+        Line("Average", Clock(average))
+        if rare then
+            GameTooltip:AddLine("Unusually long", unpack(RED))
+        else
+            local minutes = math.max(1, math.floor(every / 60 + 0.5))
+            Line("Waits this long", minutes < 60 and ("every %d min"):format(minutes)
+                or ("every %d h"):format(math.floor(minutes / 60 + 0.5)))
+        end
     end
     local old = {}
     for _, channel in ipairs(Wuber:Channels() or {}) do
         if channel.old and channel.old >= OLD then old[#old + 1] = channel.word end
     end
-    if #old > 0 then Line("Old status still shown", table.concat(old, ", ")) end
+    if #old > 0 then Line("Your status outdated", table.concat(old, ", ")) end
     GameTooltip:Show()
 end
 
@@ -597,22 +598,18 @@ local function ShowPanel()
 end
 
 local function OnBusyEnter(button)
-    UI.Tooltip(button, "Mark yourself as busy",
-        "Wuber then sends riders to other drivers, and only those who pick you themselves still come",
-        "Lasts until you click again or close. To take nobody at all, use Wuber's Pause")
+    UI.Tooltip(button, "Busy", "Direct requests only")
 end
 
 local function OnAutoBusyEnter(box)
-    UI.Tooltip(box, "Let Wuber mark you as busy",
-        "Off: riders see you as open, however many riders you have",
-        "On: they see how many are before them, and from three on that you're busy. Free drivers go first then")
+    UI.Tooltip(box, "Auto busy", "Queue visible to riders", "Busy at 3+ in queue")
 end
 
--- Without the button when Wuber's word on you can't be changed.
+-- Without the button when Wuber's word on you can't be changed, or while
+-- WuberChannels.lua isn't loaded.
 local function UpdateBusy()
-    local busy, mine = Wuber:Busy(), Wuber.mine
+    local busy, mine = Wuber.Busy and Wuber:Busy(), Wuber.mine
     for _, part in ipairs({ panel.busy, panel.autoBusy, panel.autoBusy.label }) do part:SetShown(busy ~= nil) end
-    panel.busy:SetText(busy and "End busy" or "Mark as busy")
     panel.busy:SetEnabled(busy or mine ~= nil and mine.state ~= "closed")
     if busy then panel.busy:LockHighlight() else panel.busy:UnlockHighlight() end
     panel.autoBusy:SetChecked(addon.db.wuber.autoBusy)
@@ -745,7 +742,7 @@ local function Create()
     panel.alert:SetPoint("BOTTOMLEFT", 10, 78)
     panel.afkAlert = UI.Check(panel, "Alert 1 min before AFK", function(on) addon.db.wuber.afkAlert = on end)
     panel.afkAlert:SetPoint("BOTTOMLEFT", 10, 54)
-    panel.busy = UI.Button(panel, "", 102, 22)
+    panel.busy = UI.Button(panel, "Busy", 102, 22)
     panel.busy:SetPoint("BOTTOMRIGHT", -12, 79)
     panel.busy:SetScript("OnClick", function() Wuber:SetBusy(not Wuber:Busy()) end)
     panel.busy:SetScript("OnEnter", OnBusyEnter)
