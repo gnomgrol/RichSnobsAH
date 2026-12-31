@@ -8,6 +8,7 @@ local Plain, Key, Person = Summons.Plain, Summons.Key, Summons.Person
 
 local POST_AGAIN = 30        -- seconds until you can post once more
 local MOST = 255             -- letters of a line
+local GROUPED_AGAIN = 60     -- seconds until they hear once more that they're in a group
 
 -- A whisper of nothing but one of these is a request for sure, and so is one with
 -- a word of the second list, unless a word of the third says it is about something
@@ -52,15 +53,17 @@ addon:On("CHAT_MSG_WHISPER", function(text, sender)
     local asks, sure = Asks(words)
     if ENOUGH[words] then
         Summons:Cancelled(net, key)
-    elseif SURE[words] or asks then
-        -- Whoever is in your group already only talks.
+    elseif SURE[words] or asks or sure and Summons:IsAway(key) then
+        -- Whoever had to leave a group first may say anything ("ok left"), and
+        -- whoever is in yours already only talks.
         local ride = Summons:Ride(key)
-        if ride and ride.state ~= "paid" and ride.state ~= "asks" then
+        if ride and ride.state ~= "paid" and ride.state ~= "asks" and ride.state ~= "invited" then
             ride.said = text
             addon:Fire("SUMMONS")
             return
         end
-        Summons:Request(net, { key = key, name = Person(sender), address = sender, sure = SURE[words] or sure, said = text })
+        Summons:Request(net, { key = key, name = Person(sender), address = sender, said = text,
+            sure = SURE[words] or sure or Summons:IsAway(key) })
     end
 end)
 
@@ -68,7 +71,11 @@ local function Whisper(ride, text)
     if not InCombatLockdown() then pcall(C_ChatInfo.SendChatMessage, text, "WHISPER", nil, ride.address) end
 end
 
-function net:Grouped(ride) Whisper(ride, "you're in a group, leave it and whisper me again") end
+function net:Grouped(ride)
+    if GetTime() - (ride.grouped or -GROUPED_AGAIN) < GROUPED_AGAIN then return end
+    ride.grouped = GetTime()
+    Whisper(ride, "you're in a group, leave it and i'll invite you")
+end
 
 function net:Queue(ride, position)
     if ride.told then return end

@@ -235,16 +235,47 @@ local function Riding(driver)
     return driver.riders > 0 and ("%d in line"):format(driver.riders) or "Open"
 end
 
+-- Your chat with the request in it, for those whose addon doesn't answer a booking.
+local function AskFor(driver) Summons.Tell(driver.address, "summon " .. driver.place) end
+
+local leaving -- { owner, Open, at }: the menu that comes back once you left your group
+
+-- The first lines of a menu to book from: what stands in the way, and the way out of it.
+-- Second, whether nothing does. Open(owner) opens that menu once more.
+function Summons.BookMenu(owner, Open)
+    local port = Summons:Port()
+    if port and not port.over then
+        return { { text = "Cancel booking", color = C.bad, click = function()
+            Summons:Unbook()
+            Open(owner)
+        end } }, false
+    elseif IsInGroup() then
+        return { { text = "Requires no group", color = C.warn }, { text = "Leave group", click = function()
+            leaving = { owner = owner, Open = Open, at = GetTime() }
+            Summons:LeaveGroup()
+        end } }, false
+    end
+    return {}, true
+end
+
+addon:On("GROUP_ROSTER_UPDATE", function()
+    local menu = leaving
+    if not menu or IsInGroup() then return end
+    leaving = nil
+    if GetTime() - menu.at < 5 and menu.owner:IsVisible() then menu.Open(menu.owner) end
+end)
+
 local function OnDriverClick(row)
     local driver = row.data.driver
     if not driver then return Summons.Map:Open(row.data.place, row.data) end
-    local wait = Summons:PortWait(driver)
-    Flat.Menu(row, {
-        { text = "Book", off = not row.data.free, click = function() Summons:Book(driver) end },
-        { text = wait > 0 and ("Ask by whisper (%d s)"):format(wait) or "Ask by whisper", off = wait > 0 or InCombatLockdown(),
-            click = function() Summons:WhisperPort(driver) end },
-        { text = "Whisper", click = function() Summons.Tell(driver.address) end },
-    })
+    local items, free = {}, false
+    if not row.data.here then items, free = Summons.BookMenu(row, OnDriverClick) end
+    items[#items + 1] = { text = "Book", off = not free or row.data.here or driver.state == "paused",
+        click = function() Summons:Book(driver) end }
+    items[#items + 1] = { text = "Whisper", click = function()
+        if row.data.here then Summons.Tell(driver.address) else AskFor(driver) end
+    end }
+    Flat.Menu(row, items)
 end
 
 local function DriverTip(tip, row)
@@ -303,8 +334,9 @@ local function DrawDriver(row, data)
     row.book:SetEnabled(data.free)
 end
 
--- The places with what the map needs as well: { place, here, drivers, count, low,
--- wanted, map, x, y }, wanted being the riders who wait for a driver there.
+-- The places with what the map needs as well: { place, here, stand, drivers, count,
+-- low, wanted, map, x, y }, here being the one you sell for, stand the one you stand
+-- at, and wanted the riders who wait for a driver there.
 local NEAR = 0.04 -- of a map's width: drivers this close stand at the same spot
 local spots = {}  -- [place in lower case] = { map, x, y }
 
@@ -350,7 +382,10 @@ function Summons:Everywhere()
         at.drivers[#at.drivers + 1], at.count = driver, at.count + 1
         if driver.state == "open" then at.low = math.min(at.low or driver.price, driver.price) end
     end
-    for _, place in ipairs(out) do Spot(place) end
+    for _, place in ipairs(out) do
+        Spot(place)
+        place.stand = Same(place.place, self:Here()) or self:Beside(place.map, place.x, place.y)
+    end
     for _, wish in pairs(self.Wuber:Wishes()) do At(wish.place).wanted = wish end
     return out
 end
@@ -396,8 +431,7 @@ function everywhere:Create(frame)
     self.port.cancel = Flat.Button(self.port, "Cancel", 66, 24, "soft", function() Summons:Unbook() end)
     self.port.cancel:SetPoint("RIGHT", -6, 0)
     self.port.whisper = Flat.Button(self.port, "Whisper", 72, 24, "primary", function()
-        Summons:WhisperPort(self.port.data)
-        Summons.Draw()
+        AskFor(self.port.data)
     end)
     self.port.whisper:SetPoint("RIGHT", -6, 0)
     self.list = Flat.List(frame, ROW, MakeDriver, DrawDriver)
@@ -415,7 +449,7 @@ function everywhere:Draw()
         self.port.text:SetText(("%s  ·  %s  ·  %s  ·  %s"):format(port.name, port.place, Money(port.price),
             Flat.Paint(state, port.over and port.note ~= "Done" and C.bad or C.good)))
         self.port.cancel:SetShown(not port.over)
-        self.port.whisper:SetShown(port.over == true and port.note == "No answer" and Summons:PortWait(port) == 0)
+        self.port.whisper:SetShown(port.over == true and port.note == "No answer")
     end
     local places, rows = Summons:Everywhere(), {}
     table.sort(places, Before(addon.db.summons.order or 1))
@@ -424,7 +458,7 @@ function everywhere:Draw()
         local whole, found = place.place:lower():find(find, 1, true) ~= nil, {}
         for _, driver in ipairs(place.drivers) do
             if whole or driver.name:lower():find(find, 1, true) then
-                found[#found + 1] = { driver = driver, here = place.here, free = alone and not place.here and driver.state ~= "paused" }
+                found[#found + 1] = { driver = driver, here = place.stand, free = alone and not place.stand and driver.state ~= "paused" }
             end
         end
         if whole or #found > 0 then

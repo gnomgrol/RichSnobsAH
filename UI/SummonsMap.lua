@@ -87,17 +87,22 @@ local function SignTip(tip, sign)
     if more > 0 then tip:Line(("%d more"):format(more)) end
 end
 
+-- "Book to" takes the first driver of the place, the cheapest who is open; the others
+-- have a line of their own under it.
 local function OnSignClick(sign)
-    local port, items, left = Summons:Port(), {}, MOST
-    local free = not IsInGroup() and not (port and not port.over)
+    local items, free = Summons.BookMenu(sign, OnSignClick)
+    local left = MOST
     for _, place in ipairs(sign.places) do
-        if left > 0 then items[#items + 1] = { text = "Book to " .. place.place } end
-        for _, driver in ipairs(place.drivers) do
+        local first = true
+        for _, driver in ipairs(place.stand and {} or place.drivers) do
             if left > 0 and driver.state ~= "paused" then
-                left = left - 1
-                items[#items + 1] = { text = ("%s  %s"):format(driver.name, Money(driver.price)), off = not free or place.here,
-                    click = function() Summons:Book(driver) end }
+                items[#items + 1] = { text = ("%s  %s"):format(first and "Book to " .. place.place or driver.name, Money(driver.price)),
+                    color = first and C.accent or nil, off = not free, click = function() Summons:Book(driver) end }
+                first, left = false, left - 1
             end
+        end
+        if first and left > 0 then
+            items[#items + 1] = { text = place.place .. ": " .. (place.stand and "here" or "paused") }
         end
     end
     Flat.Menu(sign, items)

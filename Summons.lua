@@ -73,6 +73,8 @@ local LATE_ANSWER = 15       -- seconds one of those waits before their addon he
 local INVITE_SHOWN = 60      -- seconds a clicker counts as invited
 local NOTES = 80             -- lines kept of what happened
 local SAME_NOTE = 45         -- seconds in which the same line is only counted up
+local ANSWERED = 3           -- seconds in which the game says whether an invite got through
+local AGAIN = { 4, 8, 15, 30, 30, 30 } -- seconds until somebody in another group is invited once more
 local PORT_OVER = 25         -- seconds the end of a booking stays to be read
 Summons.LOWEST = 10000       -- riders with Wuber don't see a driver who asks less
 
@@ -482,10 +484,13 @@ local function TellQueue()
     end
 end
 
-local function Invite(ride)
+-- again: one more try for somebody in another group. turned: how often it failed.
+local function Invite(ride, again)
+    ride.retry, ride.turned = nil, again and ride.turned or 0
     local ok = pcall(C_PartyInfo.InviteUnit, ride.address)
     if not ok then return Set(ride, "asks", "Invite failed") end
     Set(ride, "invited")
+    if again then return end
     Summons:Note(("%s invited"):format(ride.name))
     TellRide(ride, "Stage", "invited")
 end
@@ -515,6 +520,12 @@ function Summons:Accept(ride)
     TellRide(ride, "Accept", 60 * (before + 1))
     Set(ride, "queued")
     TellQueue()
+end
+
+-- Whether your invite failed because they are in another group.
+function Summons:IsAway(key)
+    local ride = self:Ride(key)
+    return ride ~= nil and ride.state == "asks" and ride.note == IN_GROUP
 end
 
 -- Takes a rider off the list; one in your group is then to be removed from it.
@@ -660,13 +671,23 @@ function Summons:Request(net, who)
         if who.id then ride.net, ride.id, ride.address = who.net, who.id, who.address end
         ride.channel, ride.said = who.channel or ride.channel, who.said or ride.said
         if who.grouped then
-            if ride.state == "invited" or ride.state == "asks" then Set(ride, "asks", IN_GROUP) end
+            if ride.state == "invited" or ride.state == "asks" then
+                ride.retry = nil
+                Set(ride, "asks", IN_GROUP)
+            end
         elseif ride.state == "asks" then
+            -- Whoever had to leave a group has been taken before.
+            local back = self:IsAway(who.key)
             local fare = Fare(who.price)
+            ride.retry = nil
             if not fare then return TellRide(ride, "Refuse", "price") end
             ride.price = fare
             Set(ride, "asks")
-            if open and who.sure then self:Accept(ride) end
+            if (open or back) and who.sure then self:Accept(ride) end
+        elseif ride.state == "invited" and who.sure and GetTime() - ride.at >= ANSWERED then
+            -- Nobody asks again with your invite in front of them, so it never got there.
+            ride.state = "asks"
+            self:Accept(ride)
         elseif who.id then
             TellRide(ride, "Accept", ride.state == "queued" and 60 * (ride.position or 1) or 0)
             if ride.state ~= "queued" then TellRide(ride, "Stage", "invited") end
@@ -1106,6 +1127,11 @@ addon:On("GROUP_ROSTER_UPDATE", function()
     for i = #lifts, 1, -1 do
         if not members[lifts[i].key] then Drop(lifts[i]) end
     end
+    if port and members[port.key] then
+        port.joined = true
+    elseif port and port.joined and not IsInGroup() then
+        Summons:PortNews("over", port.state == "here" and "Done" or "Left group")
+    end
     Changed()
 end)
 
@@ -1125,15 +1151,45 @@ for name, note in pairs({ ERR_DECLINE_GROUP_S = "Declined", ERR_ALREADY_IN_GROUP
     end
 end
 
+ANSWERS[#ANSWERS + 1] = { note = IN_GROUP, pattern = "^(.+) has already been invited" }
+
+-- The invited rider the game means, which may leave out the surname.
+local function Invited(key)
+    local ride, found = Summons:Ride(key), nil
+    if ride then return ride.state == "invited" and ride or nil end
+    for _, other in ipairs(rides) do
+        if other.state == "invited" and (other.key .. " "):sub(1, #key + 1) == key .. " " then
+            if found then return nil end
+            found = other
+        end
+    end
+    return found
+end
+
+-- The game says the same while somebody else's invite is open at them, so they
+-- only hear of it when the next one fails as well.
+local function TurnedAway(ride)
+    ride.turned = (ride.turned or 0) + 1
+    ride.retry = AGAIN[ride.turned]
+    if ride.turned == 1 then BadNote(ride, IN_GROUP) end
+    if ride.turned == 2 then TellRide(ride, "Grouped") end
+    Set(ride, "asks", IN_GROUP)
+end
+
 addon:On("CHAT_MSG_SYSTEM", function(text)
     text = Plain(text)
-    if #rides == 0 or type(text) ~= "string" then return end
+    if type(text) ~= "string" then return end
     for _, answer in ipairs(ANSWERS) do
-        local ride = Summons:Ride(Key(text:match(answer.pattern)))
-        if ride and ride.state == "invited" then
-            if answer.note == IN_GROUP then TellRide(ride, "Grouped") else TellRide(ride, "Refuse", "busy") end
-            Set(ride, "asks", answer.note)
-            return
+        local key = Key(text:match(answer.pattern))
+        local ride = key and Invited(key)
+        if ride then
+            if answer.note == IN_GROUP then return TurnedAway(ride) end
+            TellRide(ride, "Refuse", answer.note == "Declined" and "invite" or "busy")
+            BadNote(ride, answer.note)
+            return Set(ride, "asks", answer.note)
+        elseif key and called[key] then
+            called[key] = nil
+            return Draw()
         end
     end
 end)
@@ -1146,7 +1202,16 @@ local function LookAt(ride, now)
     elseif ride.state == "asks" and age > ASKS_LAST then
         Drop(ride)
         Draw()
-    elseif ride.state == "asks" and ride.late and ride.id and not ride.told and not open and age > LATE_ANSWER then
+    elseif ride.state == "asks" and ride.retry and age >= ride.retry and Leads() then
+        if Summons:Seats() > 0 then
+            Invite(ride, true)
+        elseif ride.turned == 1 then
+            -- Full, but they can leave their group meanwhile.
+            ride.turned = 2
+            TellRide(ride, "Grouped")
+        end
+    elseif ride.state == "asks" and ride.late and ride.id and not ride.told and not ride.note and not open
+        and age > LATE_ANSWER then
         -- Their addon gives up on it. An invite of yours still reaches them.
         ride.told = true
         TellRide(ride, "Refuse", "closed")
@@ -1247,7 +1312,12 @@ end
 -- beside you may call it by the zone and you by the spot.
 function Summons:IsHere(place, map, x, y)
     if place:lower() == self:Place():lower() then return true end
-    if Settings().place or not x or not y then return false end
+    return not Settings().place and self:Beside(map, x, y)
+end
+
+-- Whether you stand there yourself, whatever place you sell for.
+function Summons:Beside(map, x, y)
+    if not x or not y then return false end
     local myMap, myX, myY = self:Position()
     return myX ~= nil and myMap == map and math.abs(myX - x) < BESIDE and math.abs(myY - y) < BESIDE
 end
@@ -1304,6 +1374,8 @@ function Summons:PortNews(state, note)
 end
 
 function Summons:Port() return port end
+
+function Summons:LeaveGroup() pcall(C_PartyInfo.LeaveParty) end
 
 -- The driver you booked invites you.
 addon:On("PARTY_INVITE_REQUEST", function(name)

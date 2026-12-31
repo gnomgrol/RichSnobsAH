@@ -260,9 +260,17 @@ end
 -- Your riders
 --------------------------------------------------------------------------------
 
-local function Tell(address)
+-- Opens your chat for a whisper; text: what already stands in it, to send with Enter.
+local function Tell(address, text)
     local Send = ChatFrameUtil and ChatFrameUtil.SendTell or ChatFrame_SendTell
-    if Send then Send(address) end
+    if not Send then return end
+    Send(address)
+    -- The game fills in the name a moment later and would wipe it.
+    if text then C_Timer.After(0.1, function()
+        local Active = ChatFrameUtil and ChatFrameUtil.GetActiveWindow or ChatEdit_GetActiveWindow
+        local box = Active and Active()
+        if box then box:Insert(text) end
+    end) end
 end
 Summons.Tell = Tell
 
