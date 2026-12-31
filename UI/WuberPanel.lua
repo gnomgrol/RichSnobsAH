@@ -13,8 +13,10 @@
 -- where you were turned away, with a white border during a try. The box beside
 -- them has how many of the game's 20 channels are taken; a click on it lists
 -- them all, to leave some and make room. Then come the rides an hour with extra
--- channels on and off. The X hides the panel; a button at the top of Wuber's selling page
--- then brings it back, as /rsah wuber does.
+-- channels on and off. The button beside the alerts marks you as busy, which
+-- Wuber does by itself only with the box under it ticked. The X hides the
+-- panel; a button at the top of Wuber's selling page then brings it back, as
+-- /rsah wuber does.
 
 local _, addon = ...
 local UI = addon.UI
@@ -169,7 +171,10 @@ local function StateText()
         if Wuber:PausedAFK() then return "Paused by Wuber: you're AFK", RED end
         return "Paused by Wuber: away, or crew or shards short", RED
     end
-    if mine.state == "busy" then return "You're busy: nobody new can book you", RED end
+    if mine.state == "busy" then
+        if mine.lastRide then return "Your last ride: nobody new can book you", RED end
+        return "You're busy: only riders who pick you come", RED
+    end
     if mine.state ~= "open" then return "Not listed: crew short or no summoning spot", RED end
     if mine.shares then
         local others = Wuber.sharing - 1
@@ -180,6 +185,7 @@ local function StateText()
         if others == 0 then return "Riders get you first", GREEN end
         return ("You share riders evenly with %d %s"):format(others, others == 1 and "other" or "others"), GREEN
     end
+    if mine.seats == 0 then return "Your group is full: free drivers go first", WHITE end
     if mine.riders > 0 then return "Free drivers go first while you have riders", WHITE end
     if Wuber.limit and mine.order > Wuber.limit then
         return "Cheaper drivers get riders first", RED
@@ -590,6 +596,28 @@ local function ShowPanel()
     PlaceOpener()
 end
 
+local function OnBusyEnter(button)
+    UI.Tooltip(button, "Mark yourself as busy",
+        "Wuber then sends riders to other drivers, and only those who pick you themselves still come",
+        "Lasts until you click again or close. To take nobody at all, use Wuber's Pause")
+end
+
+local function OnAutoBusyEnter(box)
+    UI.Tooltip(box, "Let Wuber mark you as busy",
+        "Off: riders see you as open, however many riders you have",
+        "On: they see how many are before them, and from three on that you're busy. Free drivers go first then")
+end
+
+-- Without the button when Wuber's word on you can't be changed.
+local function UpdateBusy()
+    local busy, mine = Wuber:Busy(), Wuber.mine
+    for _, part in ipairs({ panel.busy, panel.autoBusy, panel.autoBusy.label }) do part:SetShown(busy ~= nil) end
+    panel.busy:SetText(busy and "End busy" or "Mark as busy")
+    panel.busy:SetEnabled(busy or mine ~= nil and mine.state ~= "closed")
+    if busy then panel.busy:LockHighlight() else panel.busy:UnlockHighlight() end
+    panel.autoBusy:SetChecked(addon.db.wuber.autoBusy)
+end
+
 local function Refresh()
     if not panel or not WuberFrame:IsVisible() then return end
     PlaceOpener()
@@ -607,6 +635,7 @@ local function Refresh()
     UpdateWait()
     panel.alert:SetChecked(addon.db.wuber.alert)
     panel.afkAlert:SetChecked(addon.db.wuber.afkAlert)
+    UpdateBusy()
     UpdateMatch()
     UpdateGroup()
     UpdateChannels()
@@ -716,6 +745,16 @@ local function Create()
     panel.alert:SetPoint("BOTTOMLEFT", 10, 78)
     panel.afkAlert = UI.Check(panel, "Alert 1 min before AFK", function(on) addon.db.wuber.afkAlert = on end)
     panel.afkAlert:SetPoint("BOTTOMLEFT", 10, 54)
+    panel.busy = UI.Button(panel, "", 102, 22)
+    panel.busy:SetPoint("BOTTOMRIGHT", -12, 79)
+    panel.busy:SetScript("OnClick", function() Wuber:SetBusy(not Wuber:Busy()) end)
+    panel.busy:SetScript("OnEnter", OnBusyEnter)
+    panel.busy:SetScript("OnLeave", GameTooltip_Hide)
+    panel.busy:SetMotionScriptsWhileDisabled(true)
+    panel.autoBusy = UI.Check(panel, "Auto busy", function(on) Wuber:SetAutoBusy(on) end)
+    panel.autoBusy:SetPoint("BOTTOMLEFT", 184, 54)
+    panel.autoBusy:SetScript("OnEnter", OnAutoBusyEnter)
+    panel.autoBusy:SetScript("OnLeave", GameTooltip_Hide)
     panel.extra = UI.Check(panel, "Extra channels", function(on)
         Wuber:SetExtra(on)
         UpdateChannels()

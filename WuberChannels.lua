@@ -26,8 +26,12 @@
 -- logged in, none of its files: they deny Wuber the channels held here, keep
 -- it from giving up places, and stop its own tries at the full ones, for each
 -- of which it leaves the channel after yours. Which channel a rider was last
--- heard on tells where their request came from. Written for Wuber 3.0.2, its
--- Net/Channels.lua, Net/ChannelSlots.lua and Net/Base.lua.
+-- heard on tells where their request came from.
+--
+-- Whether riders are told you're busy is up to you here as well, not to Wuber:
+-- see Told. Written for Wuber 3.0.2 and checked with 4.2.0, its
+-- Net/Channels.lua, Net/ChannelSlots.lua, Net/Base.lua, Drive/Net.lua and
+-- Drive/AutoReply.lua.
 
 local _, addon = ...
 local Wuber = addon.Wuber
@@ -97,6 +101,8 @@ local numbers = {}   -- [the number of a message sent from here] = when
 local speaking = false -- a message from here is being sent
 local requests = {}  -- [rider] = { id, at, key, extra }: their last request, and the channel it came from
 local throttles = 0  -- how often the game had throttled Wuber at the last look
+local canBusy = false -- what riders are told of you can be changed
+local busy = false   -- you marked yourself as busy
 local loadedAt, openAt, closedAt = GetTime(), nil, nil
 
 -- tries, tried (when it was last joined), last (the last try of any kind), full, wait (no try before that), players ([name] =
@@ -343,6 +349,69 @@ local function Replace(module, name, fn)
     module[name] = fn
 end
 
+-- Wuber calls you busy from three riders waiting for their summon on, and with
+-- one or two it says how many are before the next. Either way riders get every
+-- free driver first. Unless you leave that to Wuber, you're open however many
+-- you have, and busy only by your own button. Wuber still says when you take
+-- your last ride or your clickers are offline, and how many seats are free.
+-- Riders in line are told only while there is none: with one free, a rider is
+-- in line for no longer than the second until your invite.
+local function Told(listing)
+    if type(listing) ~= "table" or listing.state == "paused" then return listing end
+    if not addon.db.wuber.autoBusy then
+        if listing.state == "busy" and not Ask("Drive.LastRide") and not Ask("Drive.CrewParked") then
+            listing.state = "open"
+        end
+        if listing.state == "open" then
+            listing.ahead = nil
+            if (listing.seats or 0) > 0 then listing.queue = 0 end
+        end
+    end
+    if busy then listing.state, listing.ahead = "busy", nil end
+    return listing
+end
+
+-- Whether this was kept by this character through a /reload just now.
+local function Reloaded(kept) return kept and kept.guid == UnitGUID("player") and time() - kept.at < RELOAD end
+
+local function InstallBusy()
+    local drive = type(_G.Wuber) == "table" and _G.Wuber.Drive
+    if canBusy or not addon.db or type(drive) ~= "table" or type(drive.NetBeacon) ~= "function" then return end
+    canBusy = true
+    Replace(drive, "NetBeacon", function(...) return Told(raw.NetBeacon(...)) end)
+    -- No whisper offers a summon to people who ask in chat meanwhile, as during
+    -- a ride. One who was just invited is still told why.
+    if type(drive.CanReply) == "function" then
+        Replace(drive, "CanReply", function(sender, isPortal, justRequested)
+            if busy and not justRequested then return false, "a ride is in progress" end
+            return raw.CanReply(sender, isPortal, justRequested)
+        end)
+    end
+    busy = Reloaded(addon.db.wuber.busy) and true or false
+    addon.db.wuber.busy = nil
+end
+
+-- Whether you're marked as busy by your own button; nil when that can't be done.
+function Wuber:Busy()
+    if canBusy then return busy end
+end
+
+local function TellBusy()
+    Ask("Drive.NetCheck")
+    Wuber:Update()
+end
+
+function Wuber:SetBusy(on)
+    busy = canBusy and on
+    TellBusy()
+end
+
+-- Whether Wuber says by itself that you're busy or how many riders you have.
+function Wuber:SetAutoBusy(on)
+    addon.db.wuber.autoBusy = on
+    TellBusy()
+end
+
 local function Install()
     if net or not addon.db or type(_G.Wuber) ~= "table" or type(_G.Wuber.modules) ~= "table" then return end
     local found = {}
@@ -451,7 +520,7 @@ local function Install()
 
     -- Through a /reload the game keeps you in them.
     local kept = addon.db.wuber.held
-    if kept and kept.guid == UnitGUID("player") and time() - kept.at < RELOAD then
+    if Reloaded(kept) then
         for _, name in ipairs(kept) do held[name:lower()] = name end
     end
     addon.db.wuber.held = nil
@@ -808,7 +877,7 @@ local function Tally()
     end
     rides, paidAt = count, last
     local state = Wuber.mine and Wuber.mine.state
-    if state == "open" or state == "busy" then
+    if not busy and (state == "open" or state == "busy") then
         tally.seconds, waits.now = tally.seconds + 1, waits.now + 1
     end
 end
@@ -1064,13 +1133,24 @@ local function Tick()
     end
 end
 
-addon:Listen("DB_READY", Install)
+-- Closing ends a busy of your own, so one you forgot costs no riders the next time.
+local function EndBusy()
+    if busy and GetTime() - loadedAt >= SETTLE and not Ask("Drive.Selling") then Wuber:SetBusy(false) end
+end
+
+addon:Listen("DB_READY", function()
+    InstallBusy()
+    Install()
+end)
 addon:On("PLAYER_ENTERING_WORLD", function() loadedAt = GetTime() end)
 addon:Listen("LOGIN", function()
+    InstallBusy()
     Install()
+    if canBusy then C_Timer.NewTicker(1, EndBusy) end
     if net then C_Timer.NewTicker(1, Tick) end
 end)
 addon:On("PLAYER_LOGOUT", function()
+    addon.db.wuber.busy = busy and { guid = UnitGUID("player"), at = time() } or nil
     if not next(held) then return end
     local kept = { guid = UnitGUID("player"), at = time() }
     for _, name in pairs(held) do kept[#kept + 1] = name end

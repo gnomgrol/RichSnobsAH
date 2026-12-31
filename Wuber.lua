@@ -425,6 +425,7 @@ local function MyRow(settings)
         state = state,
         manual = settings.paused, -- by your own Pause, not by Wuber's
         roaming = roaming, -- when the pause for your moves ends
+        lastRide = Ask("Drive.LastRide") == true, -- you take no new riders, then close
         riders = said and (said.queue or 0) + (said.ahead or 0) or 0,
         seats = said and said.seats,
         hour = heard.wuberHour == true,
