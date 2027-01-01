@@ -57,6 +57,10 @@ local NOT_CAST = 1.5         -- seconds after your click in which the cast has t
 local ANNOUNCED = 60         -- seconds in which your group hears of the same summon only once
 local NO_CAST = "Not cast"   -- what stands at a rider then
 local PROOF = 1.5            -- seconds after the ritual in which the shard goes or the summon shows
+local SOUL_BAG = 4           -- the bit of bags that take nothing but Soul Shards
+local AT_A_TIME = 24         -- shards moved to or from the bank at once, the next when they are there
+local SETTLED = 0.3          -- seconds until those that didn't move were refused
+local LOST_MOVE = 5          -- seconds without an answer after which moving them ends
 local TRADE_AFTER = 1        -- seconds after they land until the trade opens
 local TRADE_AGAIN = 20       -- seconds until it is opened once more
 local TRADE_TRIES = 2        -- times it opens by itself
@@ -980,6 +984,125 @@ function Summons:MarkPaid(ride)
 end
 
 --------------------------------------------------------------------------------
+-- Soul Shards to the bank and back
+--------------------------------------------------------------------------------
+
+local bankOpen = false
+local move                   -- those on their way: { toBank, moved, all, at, pairs }
+local moved                  -- how the last move ended: { text, bad }
+
+-- Your bags or the tabs of your own bank.
+local function Containers(inBank)
+    local out = {}
+    if inBank then
+        for i = 1, 9 do out[#out + 1] = Enum.BagIndex["CharacterBankTab_" .. i] end
+    else
+        for bag = 0, NUM_TOTAL_EQUIPPED_BAG_SLOTS or NUM_BAG_SLOTS or 4 do out[#out + 1] = bag end
+    end
+    return out
+end
+
+-- The slots with a shard there, soul bags last, and the empty ones that take one, soul
+-- bags first: { bag, slot } each. Shards don't stack.
+local function ShardSlots(inBank)
+    local full, empty = { [true] = {}, [false] = {} }, { [true] = {}, [false] = {} }
+    local kind = bit.bor(SOUL_BAG, C_Item.GetItemFamily(SHARD) or 0)
+    for _, bag in ipairs(Containers(inBank)) do
+        local _, family = C_Container.GetContainerNumFreeSlots(bag)
+        family = family or 0
+        local soul = bit.band(family, kind) ~= 0
+        -- A reagent bag takes none, though it says it is like any other.
+        local takes = soul or family == 0 and bag ~= Enum.BagIndex.ReagentBag
+        for slot = 1, C_Container.GetContainerNumSlots(bag) or 0 do
+            local info = C_Container.GetContainerItemInfo(bag, slot)
+            local list = info and info.itemID == SHARD and full or not info and takes and empty
+            if list then table.insert(list[soul], { bag = bag, slot = slot }) end
+        end
+    end
+    for _, at in ipairs(full[true]) do table.insert(full[false], at) end
+    for _, at in ipairs(empty[false]) do table.insert(empty[true], at) end
+    return full[false], empty[true]
+end
+
+local function EndMove(why)
+    local text = ("%d %s to %s"):format(move.moved, move.moved == 1 and "shard" or "shards", move.toBank and "bank" or "bags")
+    moved = { text = why and text .. ", " .. why or text, bad = why ~= nil }
+    Summons:Note(moved.text, why and "bad" or nil)
+    move = nil
+    Draw()
+end
+
+-- Whether all that were sent are there or back; counts those that are there.
+local function Arrived()
+    local there, open = 0, false
+    for _, pair in ipairs(move.pairs) do
+        local from = C_Container.GetContainerItemInfo(pair.from.bag, pair.from.slot)
+        local to = C_Container.GetContainerItemInfo(pair.to.bag, pair.to.slot)
+        if to and to.itemID == SHARD and not to.isLocked then
+            there = there + 1
+        elseif not from or from.isLocked or GetTime() - move.at < SETTLED then
+            open = true
+        end
+    end
+    return not open, there
+end
+
+local function MoveOn(this)
+    if move ~= this then return end
+    local function Again(seconds) C_Timer.After(seconds, function() MoveOn(this) end) end
+    if move.pairs then
+        local done, there = Arrived()
+        if not done and GetTime() - move.at < LOST_MOVE then return Again(0.1) end
+        move.moved, move.pairs = move.moved + there, nil
+        if not done or there == 0 then return EndMove("refused by the game") end
+        Draw()
+    end
+    if InCombatLockdown() then return EndMove("you are in combat") end
+    -- A ritual is judged by your shards, and what you hold would end up in the bank.
+    if cast or GetCursorInfo() then return Again(0.5) end
+    local from, to = (ShardSlots(not move.toBank)), select(2, ShardSlots(move.toBank))
+    if not from[1] then return EndMove() end
+    if not to[1] then return EndMove(("no room for %d"):format(#from)) end
+    move.pairs, move.at = {}, GetTime()
+    for i = 1, math.min(AT_A_TIME, #from, #to) do
+        C_Container.PickupContainerItem(from[i].bag, from[i].slot)
+        C_Container.PickupContainerItem(to[i].bag, to[i].slot)
+        ClearCursor()
+        move.pairs[i] = { from = from[i], to = to[i] }
+    end
+    Again(0.1)
+end
+
+-- All of them, or as many as there is room for.
+function Summons:MoveShards(toBank)
+    if move or not bankOpen or cast or InCombatLockdown() then return end
+    moved = nil
+    move = { toBank = toBank, moved = 0, all = math.min(#ShardSlots(not toBank), #select(2, ShardSlots(toBank))) }
+    MoveOn(move)
+    Draw()
+end
+
+-- { open, bank, moving, moved, all, last, bad }: whether your bank is open, the shards in
+-- it then, and how the move goes or the last one went.
+function Summons:ShardMove()
+    return { open = bankOpen, bank = bankOpen and #ShardSlots(true) or nil, moving = move ~= nil,
+        moved = move and move.moved, all = move and move.all, last = moved and moved.text, bad = moved and moved.bad }
+end
+
+addon:On("BANKFRAME_OPENED", function()
+    bankOpen, moved = true, nil
+    Draw()
+end)
+addon:On("BANKFRAME_CLOSED", function()
+    bankOpen = false
+    if move then
+        if move.pairs then move.moved = move.moved + select(2, Arrived()) end
+        EndMove("bank closed")
+    end
+    Draw()
+end)
+
+--------------------------------------------------------------------------------
 -- The ritual
 --------------------------------------------------------------------------------
 
@@ -987,6 +1110,10 @@ local function Shards()
     local ok, count = pcall(C_Item.GetItemCount, SHARD)
     return ok and Plain(count) or nil
 end
+
+-- Those a ritual starts with; nil while some are on their way to the bank or back, as
+-- then fewer of them prove nothing.
+local function ShardsBefore() return not move and Shards() or nil end
 
 -- How many summons your Soul Shards last for; nil if you are no Warlock.
 function Summons:Shards() return select(2, UnitClass("player")) == "WARLOCK" and Shards() or nil end
@@ -1032,7 +1159,7 @@ end
 -- The big button is about to cast at them.
 function Summons:Clicked(ride)
     local member = members[ride.key]
-    cast = { ride = ride, clicked = GetTime(), shards = Shards(), answer = member and Answered(member.unit) }
+    cast = { ride = ride, clicked = GetTime(), shards = ShardsBefore(), answer = member and Answered(member.unit) }
     local this = cast
     C_Timer.After(NOT_CAST, function()
         if cast == this and not this.started then Broke(NO_CAST) end
@@ -1073,7 +1200,7 @@ addon:On("UNIT_SPELLCAST_START", function(unit, id, spell)
     -- Cast from an action bar: at whoever is targeted.
     if not cast or cast.started then
         cast = { ride = UnitExists("target") and Summons:Ride(Key(NameOf("target"))) or nil,
-            clicked = GetTime(), shards = Shards() }
+            clicked = GetTime(), shards = ShardsBefore() }
     end
     cast.id = Plain(id)
     Started()

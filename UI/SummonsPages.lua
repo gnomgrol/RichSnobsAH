@@ -1226,6 +1226,31 @@ function settings:CreateHotkey(card)
     addon.UI.SetsHotkey(self.key, SetKey, ShowKey)
 end
 
+-- All your shards to the bank or back.
+function settings:CreateShards(card)
+    self.shards = card
+    self.toBank = Flat.Button(card, "", 140, CONTROL, "soft", function() Summons:MoveShards(true) end)
+    self.toBank:SetPoint("LEFT", INSET, 0)
+    self.toBags = Flat.Button(card, "", 140, CONTROL, "soft", function() Summons:MoveShards(false) end)
+    self.toBags:SetPoint("LEFT", self.toBank, "RIGHT", BETWEEN, 0)
+    self.moved = Flat.Text(card, 12, C.dim)
+    self.moved:SetPoint("LEFT", self.toBags, "RIGHT", 12, 0)
+    self.moved:SetPoint("RIGHT", -INSET, 0)
+end
+
+function settings:DrawShards()
+    local inBags = Summons:Shards()
+    if not inBags then return end
+    local now = Summons:ShardMove()
+    local ready = now.open and not now.moving and not Summons:Casting() and not InCombatLockdown()
+    self.toBank:SetText("To bank " .. inBags)
+    self.toBank:SetEnabled(ready and inBags > 0)
+    self.toBags:SetText("To bags" .. (now.bank and " " .. now.bank or ""))
+    self.toBags:SetEnabled(ready and now.bank > 0)
+    self.moved:SetText(now.moving and ("Moving %d of %d"):format(now.moved, now.all) or now.last or not now.open and "Open your bank" or "")
+    self.moved:SetTextColor(unpack(not now.moving and now.bad and C.warn or C.dim))
+end
+
 function settings:Create(frame)
     self.inputs = {}
     self:CreatePost(Group(frame, "Chat post", 0, 0, WIDTH, 1))
@@ -1237,12 +1262,17 @@ function settings:Create(frame)
     self.ignored = Flat.Button(ignored, "", WIDTH - 464 - 2 * INSET, CONTROL, "soft", function(button) OnIgnored(button) end)
     self.ignored:SetPoint("LEFT", INSET, 0)
     Flat.Icon(self.ignored, "down", 12):SetPoint("RIGHT", -8, 0)
+    -- Your class never changes, so others don't even get the group.
+    if select(2, UnitClass("player")) == "WARLOCK" then
+        self:CreateShards(Group(frame, "Soul Shards", 0, 462, WIDTH, 1))
+    end
 end
 
 function settings:Draw()
     for _, input in ipairs(self.inputs) do
         if not input:HasFocus() then input:Reset() end
     end
+    if self.shards then self:DrawShards() end
     self.announce:SetOn(addon.db.summons.announce)
     self.group:SetAlpha(addon.db.summons.announce and 1 or 0.4)
     self.undercut:SetOn(addon.db.wuber.alert)
