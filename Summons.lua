@@ -64,6 +64,8 @@ local OLD_PRICE = 360        -- seconds a price you asked before still counts
 local GONE = 660             -- seconds without a word until a driver is off the list
 local ASK_AGAIN = 60         -- seconds until the same driver can be asked for a port again
 local RELOAD = 120           -- seconds in which a login counts as a /reload
+local RIDING = 600           -- the same for riders who were in your group: a lost connection takes longer
+local GROUP_BACK = 10        -- seconds after a login in which the game may not know your group yet
 local ASKS_LAST = 600        -- seconds until somebody you never invited is off the list
 local NEW_ANSWER = 15        -- seconds in which the game may still show their answer to an earlier summon
 local BESIDE = 0.05          -- of a map's width and height: closer drivers are at your place, whatever they call it
@@ -80,6 +82,7 @@ local STRAYS = 20            -- kept of those who asked for a place you weren't 
 Summons.LOWEST = 10000       -- riders with Wuber don't see a driver who asks less
 
 local rides = {}             -- in the order they asked
+local BEFORE = { asks = true, queued = true, invited = true } -- the states of those who aren't in your group yet
 local lifts = {}             -- your clickers you want to summon: like a ride, but nobody pays or leaves
 local nets = {}              -- [name] = net
 local members = {}           -- [key] = { unit, name, class, online }: your group without you
@@ -483,6 +486,17 @@ local function Joined(ride)
     addon:Fire("SUMMONS_JOINED", ride)
 end
 
+-- Riders found in your group have joined, also when the game named them late or
+-- you were offline meanwhile.
+local function Seen()
+    for _, ride in ipairs(rides) do
+        if members[ride.key] then
+            if BEFORE[ride.state] then Joined(ride) end
+            ride.inGroup, ride.unseen = true, nil
+        end
+    end
+end
+
 function Summons:Accept(ride)
     if ride.state ~= "asks" then return end
     if members[ride.key] then
@@ -855,7 +869,8 @@ local function Started()
     if cast.started then return end
     cast.started = true
     if ride then
-        ride.tried = true
+        -- It only goes at somebody in your group, whether or not you saw them join.
+        ride.tried, ride.inGroup = true, true
         Set(ride, "casting")
         TellRide(ride, "Stage", "summoning")
         -- Once a ride: a second try after a failed one is no news to them.
@@ -1111,13 +1126,10 @@ end
 
 addon:On("GROUP_ROSTER_UPDATE", function()
     ReadGroup()
+    Seen()
     for i = #rides, 1, -1 do
         local ride = rides[i]
-        if members[ride.key] then
-            if ride.state == "invited" or ride.state == "queued" or ride.state == "asks" then Joined(ride) end
-        elseif ride.inGroup then
-            Left(ride)
-        end
+        if not members[ride.key] and not ride.unseen and (ride.inGroup or not BEFORE[ride.state]) then Left(ride) end
     end
     for i = #lifts, 1, -1 do
         if not members[lifts[i].key] then Drop(lifts[i]) end
@@ -1132,8 +1144,34 @@ end)
 
 addon:On("UNIT_CONNECTION", function()
     ReadGroup()
+    Seen()
     Draw()
 end)
+addon:On("UNIT_NAME_UPDATE", function(unit)
+    unit = Plain(unit)
+    if type(unit) ~= "string" or not (unit:match("^party%d") or unit:match("^raid%d")) then return end
+    ReadGroup()
+    Seen()
+    Draw()
+end)
+
+-- After a login: riders who were in your group and aren't found in it for a while
+-- have left.
+local function LookForGroup()
+    local missing = false
+    for _, ride in ipairs(rides) do missing = missing or ride.unseen ~= nil end
+    if not missing then return end
+    ReadGroup()
+    Seen()
+    for i = #rides, 1, -1 do
+        local ride = rides[i]
+        if ride.unseen then
+            ride.unseen = ride.unseen - 1
+            if ride.unseen <= 0 then Left(ride) end
+        end
+    end
+    Changed()
+end
 
 -- What the game says about an invite.
 local ANSWERS = {}
@@ -1262,6 +1300,7 @@ end
 local function Tick()
     if addon.db then
         local now = GetTime()
+        LookForGroup()
         for i = #rides, 1, -1 do
             if rides[i] then LookAt(rides[i], now) end
         end
@@ -1395,14 +1434,19 @@ addon:Listen("LOGIN", function()
     Settings().kept, Settings().auto = nil, nil
     Settings().price = math.max(Settings().price, Summons.LOWEST)
     C_Timer.After(1, Tick)
-    if not kept or kept.guid ~= UnitGUID("player") or time() - kept.at > RELOAD or Summons:Blocked() then return end
+    if not kept or kept.guid ~= UnitGUID("player") or Summons:Blocked() then return end
+    local age = time() - kept.at
     ReadGroup()
     for _, ride in ipairs(kept.rides or {}) do
         -- A ritual doesn't outlast it, and the game's clock runs on.
         if ride.state == "casting" then ride.state = "waiting" end
-        if (members[ride.key] or not ride.inGroup) and not Summons:IsClicker(ride.key) then rides[#rides + 1] = ride end
+        -- Whoever was in your group stays until it is known who still is.
+        local riding = ride.inGroup or not BEFORE[ride.state]
+        ride.unseen = riding and GROUP_BACK or nil
+        if age <= (riding and RIDING or RELOAD) and not Summons:IsClicker(ride.key) then rides[#rides + 1] = ride end
     end
-    if kept.open then Summons:Open() end
+    if kept.open and age <= RELOAD then Summons:Open() end
     if kept.busy then Summons:SetBusy(true) end
+    Seen()
     Draw()
 end)
