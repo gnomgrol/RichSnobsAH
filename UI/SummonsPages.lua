@@ -484,10 +484,19 @@ local channels = Page("Channels", true)
 local CHANNEL_STATES = { speaking = { "Advertising", C.good }, ["in"] = { "Joined", C.accent }, full = { "Full", C.bad },
     out = { "Not joined", C.dim } }
 
+local function Ago(seconds) return (seconds < 600 and Clock(seconds) or addon.Age(seconds)) .. " ago" end
+
 local function ChannelTip(tip, card)
     local data = card.data
     tip:Title(data.word)
-    if data.echoed then tip:Row("Your offer seen", Clock(data.echoed) .. " ago", C.good) end
+    local last, back = data.posted or data.echoed, data.echoed
+    if last then
+        -- It comes back within a second once it is there.
+        tip:Row("Last offer", Ago(last), back and back <= last + 1 and C.good or C.warn)
+    end
+    if data.failed then
+        tip:Row("Failed: " .. data.why, Ago(data.failed), C.bad)
+    end
     if data.players > 0 then tip:Row("Active players", tostring(data.players)) end
     if data.asks > 0 then tip:Row("Riders looking", tostring(data.asks)) end
     if data.requests > 0 then tip:Row("Requests", tostring(data.requests)) end
@@ -936,6 +945,19 @@ local function OnPostChannel(self)
     Flat.Menu(self, items)
 end
 
+local function PaceText(seconds) return seconds < 60 and seconds .. " s" or seconds / 60 .. " min" end
+
+local function OnPace(self)
+    local items = {}
+    for _, seconds in ipairs(Summons.Wuber.PACES) do
+        items[#items + 1] = { text = PaceText(seconds), on = Summons.Wuber:Pace() == seconds, click = function()
+            Summons.Wuber:SetPace(seconds)
+            Summons.Draw()
+        end }
+    end
+    Flat.Menu(self, items)
+end
+
 -- Whom you ignore, the latest first, some at a time.
 local IGNORED_ROWS = 12
 local function OnIgnored(self, from)
@@ -979,6 +1001,12 @@ function settings:Create(frame)
     self.afk:SetPoint("TOPLEFT", 0, -top - 30)
     self.ignored = Flat.Button(frame, "", 110, 28, "soft", function(button) OnIgnored(button) end)
     self.ignored:SetPoint("TOPRIGHT", 0, -top)
+    self.pace = Flat.Button(frame, "", 84, 28, "soft", OnPace)
+    self.pace:SetPoint("RIGHT", self.ignored, "LEFT", -24, 0)
+    Flat.Icon(self.pace, "down", 12):SetPoint("RIGHT", -8, 0)
+    local every = Flat.Text(frame, 12, C.soft)
+    every:SetPoint("RIGHT", self.pace, "LEFT", -12, 0)
+    every:SetText("Send offer every")
     local name = Flat.Text(frame, 12, C.soft)
     name:SetPoint("TOPLEFT", 0, -top - 68)
     name:SetText("Your name")
@@ -1021,6 +1049,7 @@ function settings:Draw()
     end
     self.undercut:SetOn(addon.db.wuber.alert)
     self.afk:SetOn(addon.db.wuber.afkAlert)
+    self.pace:SetText(PaceText(Summons.Wuber:Pace()))
     self.ignored:SetText(("Ignored %d"):format(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
     self.post:SetText(wait > 0 and wait .. " s" or "Post")

@@ -833,16 +833,21 @@ local function CheckUndercut()
     told = price
 end
 
+local function WarnRoaming(text)
+    Alert(text, AFK_SOUND)
+    if Wuber.stand then addon.Summons:Note(text, "bad") end
+end
+
 -- Tells you when going back to a place would get you paused, and when you are.
 local function CheckRoaming()
     Wuber.returns, Wuber.returnsUntil = Wuber:Returns()
     if not Wuber.mine or Wuber.mine.state == "closed" then return end
     local news = Wuber:RoamingNews()
     if news == "paused" then
-        Alert("Paused by Wuber for 15 min: too much roaming", AFK_SOUND)
+        WarnRoaming(("Roaming: paused for %d min"):format(PLACE_PAUSE / 60))
     elseif news then
-        Alert(("Don't go back to %s for %d min, or Wuber will pause you"):format(
-            table.concat(Wuber.returns, " or "), math.ceil((Wuber.returnsUntil - GetTime()) / 60)), AFK_SOUND)
+        WarnRoaming(("Roaming: avoid %s for %d min"):format(
+            table.concat(Wuber.returns, ", "), math.ceil((Wuber.returnsUntil - GetTime()) / 60)))
     end
 end
 

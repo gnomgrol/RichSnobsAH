@@ -41,7 +41,7 @@
 -- Your clickers are kept by name for each place, so one click invites those of
 -- the place you're at. They never count as riders.
 
-local _, addon = ...
+local addonName, addon = ...
 
 local Summons = {}
 addon.Summons = Summons
@@ -66,6 +66,9 @@ local ASK_AGAIN = 60         -- seconds until the same driver can be asked for a
 local RELOAD = 120           -- seconds in which a login counts as a /reload
 local RIDING = 600           -- the same for riders who were in your group: a lost connection takes longer
 local GROUP_BACK = 10        -- seconds in which the game may not know your group yet, after a login say
+local RAID_AGAIN = 30        -- seconds until a full party that stayed one is converted again
+local REFUSED = 1            -- seconds in which the game says that it refused something
+local KICKED = 3             -- seconds the game has to remove them before the big button offers it
 local ASKS_LAST = 600        -- seconds until somebody you never invited is off the list
 local NEW_ANSWER = 15        -- seconds in which the game may still show their answer to an earlier summon
 local BESIDE = 0.05          -- of a map's width and height: closer drivers are at your place, whatever they call it
@@ -88,6 +91,10 @@ local lifts = {}             -- your clickers you want to summon: like a ride, b
 local nets = {}              -- [name] = net
 local members = {}           -- [key] = { unit, name, class, online }: your group without you
 local nameless = false       -- whether somebody is in it whose name the game doesn't know yet
+local inRaid = false         -- whether it was a raid when the game last spoke of it
+local turned = -math.huge    -- when that changed
+local tried = {}             -- [ConvertToRaid or UninviteUnit] = the last try: { at, click }
+local noRaid = false         -- the game refuses it even on a click
 local drivers = {}           -- [key] = the other sellers: { key, name, address, net, place, map, x, y, price, state,
                              -- riders, channel, heard }
 local prices = {}            -- [a price you asked before] = until when it still counts
@@ -248,6 +255,85 @@ function Summons:Seats()
         if ride.state == "invited" and not members[ride.key] or Missing(ride) then taken = taken + 1 end
     end
     return math.max(0, (IsInRaid() and 40 or 5) - taken)
+end
+
+-- Whether your party is to become a raid: you advertise and it is full, or the last
+-- seat waits for an answer while somebody is in line.
+local function WantsRaid()
+    if not open or noRaid or not IsInGroup() or IsInRaid() or not Leads() or InCombatLockdown() or IsInInstance() then
+        return false
+    end
+    if tried.ConvertToRaid and GetTime() - tried.ConvertToRaid.at < RAID_AGAIN then return false end
+    if GetNumGroupMembers() >= 5 then return true end
+    if Summons:Seats() > 0 then return false end
+    for _, ride in ipairs(rides) do
+        if ride.state == "queued" then return true end
+    end
+    return false
+end
+
+-- What the game may only allow on a click is tried without one. Once it refuses,
+-- that is kept for this version of the game, and the big button does it.
+local NEEDS_CLICK = { ConvertToRaid = "raidClick", UninviteUnit = "kickClick" }
+local BUILD = GetBuildInfo and select(2, GetBuildInfo()) or "?"
+
+local function NeedsClick(call) return Settings()[NEEDS_CLICK[call]] == BUILD end
+
+local function Try(call, click, ...)
+    tried[call] = { at = GetTime(), click = click }
+    return pcall(C_PartyInfo[call], ...)
+end
+
+local function Refused(name, what)
+    if Plain(name) ~= addonName then return end
+    what = tostring(Plain(what))
+    local call
+    for other, last in pairs(tried) do
+        if GetTime() - last.at <= REFUSED then
+            if what:find(other, 1, true) then
+                call = other
+                break
+            end
+            if not call or last.at > tried[call].at then call = other end
+        end
+    end
+    if not call then return end
+    if not tried[call].click then
+        Settings()[NEEDS_CLICK[call]] = BUILD
+    elseif call == "ConvertToRaid" then
+        noRaid = true
+    end
+    tried[call] = nil
+    Draw()
+end
+addon:On("ADDON_ACTION_BLOCKED", Refused)
+addon:On("ADDON_ACTION_FORBIDDEN", Refused)
+
+function Summons:MakeRaid(click)
+    if WantsRaid() and (click or not NeedsClick("ConvertToRaid")) then Try("ConvertToRaid", click) end
+end
+
+-- Those who paid, and whom you want out, each tried once. Not during a ritual, they
+-- may be clicking its portal.
+local function RemovePaid()
+    if NeedsClick("UninviteUnit") or cast or not IsInGroup() or not Leads() or InCombatLockdown() then return end
+    for _, ride in ipairs(rides) do
+        local member = ride.state == "paid" and members[ride.key]
+        if member and not ride.kicked then
+            ride.kicked = GetTime()
+            C_Timer.After(KICKED, Draw)
+            if not Try("UninviteUnit", nil, member.name) then
+                Settings().kickClick = BUILD
+                Draw()
+            end
+            if NeedsClick("UninviteUnit") then return end
+        end
+    end
+end
+
+-- Whether they are about to be gone without your click.
+local function Leaves(ride)
+    return not NeedsClick("UninviteUnit") and GetTime() - (ride.kicked or GetTime()) < KICKED
 end
 
 local function Near(unit)
@@ -826,7 +912,7 @@ end
 
 -- One more summon for somebody who has had one, or came by themselves.
 function Summons:Again(ride)
-    ride.anyway, ride.walked, ride.over, ride.alerted, ride.out = true, nil, nil, nil, nil
+    ride.anyway, ride.walked, ride.over, ride.alerted, ride.out, ride.kicked = true, nil, nil, nil, nil, nil
     Settled(ride.key)
     Set(ride, "waiting")
 end
@@ -1090,13 +1176,14 @@ local function NextOf(list, busy)
 end
 
 -- { kind, ride, macro, leaving }: "summon" and "remove" are macros, "accept" takes
--- the trade, "trade" and "invite" are plain clicks. Nil when there is nothing to do.
+-- the trade, "trade", "invite" and "raid" (without a ride) are plain clicks. Nil when
+-- there is nothing to do.
 -- A summon goes before the trade, for the ritual takes the time. Those who paid
 -- leave with the next summon, by its macro.
 function Summons:Next()
     ReadTrade()
     local busy = trade and trade.ride
-    local leaving, lines, out = {}, {}, nil
+    local leaving, lines, out, stays = {}, {}, nil, nil
     if Leads() then
         for _, ride in ipairs(rides) do
             local member = ride.state == "paid" and members[ride.key]
@@ -1104,7 +1191,8 @@ function Summons:Next()
             if line and #table.concat(lines, "\n") + #line < 180 then
                 lines[#lines + 1] = line
                 leaving[#leaving + 1] = ride
-                out = out or ride.out and ride
+                out = out or ride.out and not Leaves(ride) and ride
+                stays = stays or not Leaves(ride) and ride
             end
         end
     end
@@ -1136,9 +1224,10 @@ function Summons:Next()
     for _, ride in ipairs(rides) do
         if ride.state == "asks" and not ride.note then return { kind = "invite", ride = ride } end
     end
-    if leaving[1] then
-        return { kind = "remove", ride = leaving[1], macro = table.concat(lines, "\n"), leaving = leaving }
+    if stays then
+        return { kind = "remove", ride = stays, macro = table.concat(lines, "\n"), leaving = leaving }
     end
+    if NeedsClick("ConvertToRaid") and WantsRaid() then return { kind = "raid" } end
 end
 
 --------------------------------------------------------------------------------
@@ -1156,14 +1245,24 @@ local function Left(ride)
 end
 
 addon:On("GROUP_ROSTER_UPDATE", function()
+    if (IsInRaid() and true or false) ~= inRaid then
+        inRaid, turned = not inRaid, GetTime()
+        if inRaid and tried.ConvertToRaid then Summons:Note("Converted to raid") end
+        tried.ConvertToRaid = nil
+    end
     ReadGroup()
     Seen()
+    -- Nobody has left a party that just became a raid, even if the game is slow to
+    -- name them all.
+    local moving = IsInGroup() and GetTime() - turned < GROUP_BACK
     for i = #rides, 1, -1 do
         local ride = rides[i]
-        if Missing(ride) and not ride.unseen and not nameless then Left(ride) end
+        if Missing(ride) and not ride.unseen and not nameless then
+            if moving then ride.unseen = GROUP_BACK else Left(ride) end
+        end
     end
     for i = #lifts, 1, -1 do
-        if not members[lifts[i].key] then Drop(lifts[i]) end
+        if not members[lifts[i].key] and not moving then Drop(lifts[i]) end
     end
     if port and members[port.key] then
         port.joined = true
@@ -1329,6 +1428,7 @@ local function FillSeats()
 end
 
 local function Tick()
+    C_Timer.After(1, Tick) -- first, or one error would stop it until the next /reload
     if addon.db then
         local now = GetTime()
         LookForGroup()
@@ -1339,6 +1439,8 @@ local function Tick()
             if lifts[i] then LookAt(lifts[i], now) end
         end
         FillSeats()
+        Summons:MakeRaid()
+        RemovePaid()
         if port and port.over and now - port.at > PORT_OVER then
             port = nil
             Draw()
@@ -1349,7 +1451,6 @@ local function Tick()
             if now - driver.heard > GONE then drivers[key] = nil end
         end
     end
-    C_Timer.After(1, Tick)
 end
 
 --------------------------------------------------------------------------------
@@ -1471,7 +1572,7 @@ addon:Listen("LOGIN", function()
     for _, ride in ipairs(kept.rides or {}) do
         -- A ritual doesn't outlast it, and the game's clock runs on.
         if ride.state == "casting" then ride.state = "waiting" end
-        ride.at, ride.out = math.min(ride.at, GetTime()), nil
+        ride.at, ride.out, ride.kicked = math.min(ride.at, GetTime()), nil, nil
         -- Whoever was in your group stays until it is known who still is.
         local riding = ride.inGroup or not BEFORE[ride.state]
         ride.unseen = riding and GROUP_BACK or nil

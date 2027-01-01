@@ -105,7 +105,7 @@ local function Defaults()
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
-        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {},
+        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60,
             texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", thanks = "ty!", tip = "" } },
                            -- selling summons without Wuber (Summons.lua): price, copper;
                            -- clickers[place in lower case] = their names; rides and gold: how
@@ -118,8 +118,11 @@ local function Defaults()
                            -- counted, see SummonsWuber.lua; name = what riders see instead of
                            -- your character's name, "" for that; ignored = the names of those
                            -- you don't want as riders again; strays = the last who asked for
-                           -- a place you weren't at, see Summons.lua; texts: what you post and whisper, ""
-                           -- for nothing, tip when they paid more than you asked;
+                           -- a place you weren't at, see Summons.lua; record = the last
+                           -- minutes you advertised, pace = the seconds until your offer
+                           -- goes out again, for both see SummonsWuber.lua; texts: what
+                           -- you post and whisper, "" for nothing, tip when they paid
+                           -- more than you asked;
                            -- also: place = where you summon to, nil for where you stand; post =
                            -- the chat channel you post in; spot = where you moved the window,
                            -- tab = the page it shows, small = whether only its left half does;

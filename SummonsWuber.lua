@@ -6,8 +6,8 @@
 -- under the game's prefix WUBER:
 --
 --   on its channels, where everybody hears them:
---     D  a driver's offer, see Offer below for the fields; said again every
---        5 minutes and whenever it changes
+--     D  a driver's offer, see Offer below for the fields; said again whenever
+--        it changes and every 5 minutes by Wuber, by you as often as you set
 --     X  the driver stopped
 --     Q  somebody asks who is there; field 8 is the question's number
 --   whispered:
@@ -53,12 +53,15 @@ local ANSWER = 4             -- seconds the game has to answer one
 local SPARE = 1              -- of the game's 20 channels, left for you
 local LATELY = 10800         -- seconds a channel that turned you away is tried after the others
 
-local AGAIN = 300            -- seconds until your offer is said again on a channel, a tenth more or less
+local AGAIN = 300            -- seconds until the other drivers say theirs again
 local GAP = 5                -- seconds between two offers on the same channel
 local LOST = 10              -- seconds in which your own offer comes back; else it goes again, each time after twice as long
 local CHANNEL_GAP = 2        -- seconds between two messages on any channel
 local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send
-local THROTTLED = 10         -- seconds without a message once the game refused one
+local THROTTLED = 10         -- seconds without a message once the game refused one; for a single channel it took too much
+                             -- on, twice as long each time, up to REST
+local REST = 60
+local TRIES = 3              -- how often a message that isn't an offer is tried on such a channel
 local SUMMON_TIME = 20       -- seconds a summon of yours takes, as riders are told; Wuber drops less
 local MOST_SERVED = 99999    -- a higher count is no count to Wuber
 local ASKED_AGAIN = 10       -- seconds in which a rider gets the same offer only once
@@ -82,6 +85,10 @@ local TYPES = { ["EU-PvE"] = "A", ["EU-PvP"] = "B", ["EU-RP"] = "C", ["EU-RPPvP"
 local AGREE = 3              -- drivers of your server who have to name the same kind
 
 local net = {}
+-- Seconds until your offer is said again on a channel, a tenth more or less, to choose
+-- from. Riders ask whom they heard themselves before all they only know from others,
+-- but their Wuber drops whoever sends 40 messages a minute on all channels together.
+net.PACES = { 30, 60, 120, 300 }
 local side                   -- "A" or "H"
 local warlock = false        -- whether you are one
 local names = {}             -- [i] = the channel's name
@@ -103,8 +110,12 @@ local looked = {}            -- [i] = when you asked this channel who is there
 local server                 -- your server's number
 local kinds = {}             -- [driver key] = the kind they say your server is
 local seen = {}              -- [i] = when your own offer last came back from there, since you opened
+local echo                   -- { dest, state, at }: what it said, the last one from any channel
+local rests = {}             -- [i] = { till, long }: the game took too much from you there
+local posts = {}             -- [i] = { at, failed, why }: when an offer last went out there, and when and why one didn't
 local counts = { sent = 0, looking = 0 } -- since you opened: offers sent, riders who asked who is there
 local lookers = {}           -- [their key] = true; a rider's Wuber asks again and again
+local minute                 -- the minute being recorded, see Record
 local wishes = {}            -- [rider key] = { place, price, till }
 local stand = { PREFIX = PREFIX, drivers = {}, Drive = {}, DriverList = {}, channels = {} }
 
@@ -205,6 +216,7 @@ local BESIDES = { ["The Shaper's Terrace"] = "Marshal's Refuge", ["Ruins of Lord
 
 local spots, entrances, towns, dungeons, named = {}, {}, { [0] = {}, [1] = {} }, {}, {}
 local unsaid = {}            -- [name] = true: a town for which Wuber says the zone
+local mains = {}             -- [name] = { x, y, map or continent, entrance }: its first spot, on a map or in yards
 local found, foundAt         -- where you stand, and when you did
 
 local function Bare(name) return (name:lower():gsub("^the ", "")) end
@@ -217,6 +229,11 @@ for map, text in pairs(SPOTS) do
             list[#list + 1] = { name = name, x = tonumber(x) / 1000, y = tonumber(y) / 1000,
                 reach = tonumber(yards) or NEAR }
             if yards == "" then named[Bare(name)] = name end
+            -- The one Wuber has for it: no entrance if there is another, else on the first map.
+            local point, entrance = mains[name], yards ~= ""
+            if not point or point.entrance and (not entrance or map < point.map) then
+                mains[name] = { map = map, x = tonumber(x) / 1000, y = tonumber(y) / 1000, entrance = entrance }
+            end
         end
     end
 end
@@ -226,6 +243,7 @@ for continent, text in pairs(TOWNS) do
             local list = towns[continent]
             list[#list + 1] = { name = name, x = tonumber(x), y = tonumber(y), reach = TOWN,
                 side = side ~= "" and side or nil }
+            mains[name] = mains[name] or { continent = continent, x = tonumber(x), y = tonumber(y) }
         end
         if not named[Bare(name)] then named[Bare(name)], unsaid[name] = name, true end
     end
@@ -332,6 +350,25 @@ local function Known(name)
     return places[Bare(named[Bare(name)] or name)]
 end
 
+-- What Wuber.lua measures your moves with, as riders' Wuber does: a zone counts
+-- with all its land, a city or a spot as one point.
+function stand.ExactPlace(name)
+    local known = Known(name)
+    if not known then return nil end
+    local map = next(known.maps)
+    return { name = known.name, point = mains[known.name], mapID = map,
+        kind = not mains[known.name] and not CITIES[map] and "zone" or nil }
+end
+
+stand.WorldPos = World
+
+function stand.PlaceWorld(place)
+    local point = place.point
+    if point and point.continent then return point.continent, point.x, point.y end
+    if point then return World(point.map, point.x, point.y) end
+    if place.mapID then return World(place.mapID, 0.5, 0.5) end
+end
+
 -- Whether whoever asks for a summon there wants to another place than yours: its
 -- name then, nil for yours and for names unknown here. A zone and a spot in it are
 -- the same, for it depends on their copy which of the two they see.
@@ -399,6 +436,16 @@ local function Joined()
     return out, count, listed
 end
 
+-- What the game says to a message it doesn't take.
+local REFUSALS = { [3] = "Throttled", [7] = "Not in channel", [8] = "Throttled", [11] = "Blocked by the game" }
+
+local function Posted(message, now, refusal)
+    if not message.offer then return end
+    local post = posts[message.to] or {}
+    posts[message.to] = post
+    if refusal then post.failed, post.why = now, REFUSALS[refusal] or refusal and "Error " .. refusal or "Error" else post.at = now end
+end
+
 local function Flush(now)
     tokens = math.min(BURST, tokens + (now - tokensAt) * PER_SECOND)
     tokensAt = now
@@ -411,7 +458,8 @@ local function Flush(now)
         if message.kind == "CHANNEL" then
             joined = joined or Joined()
             to = joined[message.to]
-            wait = to ~= nil and now - lastOnChannel < CHANNEL_GAP
+            local rest = rests[message.to]
+            wait = to ~= nil and (now - lastOnChannel < CHANNEL_GAP or rest ~= nil and now < rest.till)
         end
         if wait then
             i = i + 1
@@ -420,6 +468,22 @@ local function Flush(now)
             if to then
                 local ok, result = pcall(C_ChatInfo.SendAddonMessage, PREFIX, message.text, message.kind, tostring(to))
                 result = ok and Plain(result)
+                local refusal = (result == false or type(result) == "number" and result ~= 0) and result
+                if refusal and minute then minute.refused = tostring(refusal) end
+                Posted(message, now, refusal)
+                if result == 8 and message.kind == "CHANNEL" then
+                    -- Only this channel: the others and the whispers go on.
+                    local rest = rests[message.to]
+                    local long = rest and math.min(rest.long * 2, REST) or THROTTLED
+                    rests[message.to] = { till = now + long, long = long }
+                    message.tries = (message.tries or 0) + 1
+                    if message.offer then
+                        if said[message.to] then said[message.to].at = -math.huge end
+                    elseif message.tries < TRIES then
+                        table.insert(outbox, i, message)
+                    end
+                    return
+                end
                 if result == 3 or result == 8 or result == 11 then
                     -- Too many at once, or none in this fight: it goes again later.
                     table.insert(outbox, i, message)
@@ -431,7 +495,11 @@ local function Flush(now)
                 if message.kind == "CHANNEL" then
                     lastOnChannel = now
                     if message.offer and said[message.to] then said[message.to].at = now end
-                    if message.about then counts.sent = counts.sent + 1 end
+                    if not refusal then
+                        rests[message.to] = nil
+                        if message.about then counts.sent = counts.sent + 1 end
+                        if minute and message.offer then minute.sent = minute.sent + 1 end
+                    end
                 end
             end
         end
@@ -544,7 +612,17 @@ local function Offer()
     return text, table.concat({ place, price, seats or "", state, net:Name() }, "~")
 end
 
-local function Spread() return AGAIN * (0.9 + math.random() * 0.2) end
+function net:Pace() return addon.db.summons.pace end
+
+function net:SetPace(seconds)
+    addon.db.summons.pace = seconds
+    for _, last in pairs(said) do last.wait = math.min(last.wait, seconds) end
+end
+
+local function Spread() return net:Pace() * (0.9 + math.random() * 0.2) end
+
+-- Seconds since your offer came back from a channel until it no longer counts as live there.
+local function Fades() return net:Pace() * 2 + 60 end
 
 -- Says your offer where it is due: new, lost on the way, or long ago. Questions to
 -- the other drivers wait for it.
@@ -557,16 +635,17 @@ local function Advertise(now)
     local due, oldest
     local function Unheard(i) return said[i] ~= nil and (seen[i] or 0) < said[i].at end
     for i in pairs((Joined())) do
-        local last = said[i]
+        local last, rest = said[i], rests[i]
         local since = last and now - last.at or math.huge
-        if since >= GAP and (not last or last.what ~= what or since >= last.wait
+        if (not rest or now >= rest.till) and since >= GAP and (not last or last.what ~= what or since >= last.wait
             or since >= last.lost and Unheard(i)) and (not oldest or since > oldest
             or since == oldest and i < due) then
             due, oldest = i, since
         end
     end
     if due then
-        said[due] = { at = now, what = what, wait = Spread(), lost = Unheard(due) and math.min(said[due].lost * 2, AGAIN) or LOST }
+        if Unheard(due) and posts[due] and posts[due].at == said[due].at then posts[due].failed, posts[due].why = said[due].at, "Not delivered" end
+        said[due] = { at = now, what = what, wait = Spread(), lost = Unheard(due) and math.min(said[due].lost * 2, net:Pace()) or LOST }
         Send(text, "CHANNEL", due, "D" .. due, true)
     end
 end
@@ -579,7 +658,7 @@ function net:Live()
     for i in pairs((Joined())) do
         out.joined = out.joined + 1
         local at, last = seen[i], said[i]
-        if at and now - at < AGAIN * 2 then
+        if at and now - at < Fades() then
             out.live, out.seen = out.live + 1, math.max(out.seen or 0, at)
         end
         local wait = last and math.max(0, last.wait - (now - last.at)) or 0
@@ -878,8 +957,14 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, way, sender, _, _, _, channel)
     if key == Key(Summons.NameOf("player")) then
         -- What you say on a channel comes back to you, which proves that it got there.
         if i and Summons:IsOpen() and text:sub(1, 4) == "D~1~" then
+            -- Each one's would fill the page.
+            if GetTime() - (seen[i] or -math.huge) >= Fades() then Summons:Note("Offer live on", nil, WORDS[i]) end
             seen[i] = GetTime()
-            Summons:Note("Offer live on", nil, WORDS[i])
+            local _, _, place, map, x, y, _, _, state = strsplit("~", text)
+            map, x, y = tonumber(map), tonumber(x), tonumber(y)
+            if map and x and y then place = Summons.Meant(place, map, x / 1000, y / 1000) end
+            echo = { dest = place, state = state, at = seen[i] }
+            if minute then minute.back = minute.back + 1 end
         end
         return
     end
@@ -889,8 +974,44 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, way, sender, _, _, _, channel)
     if version ~= 1 then return end
     table.remove(fields, 1)
     table.remove(fields, 1)
+    local what = kind == "R" and "requests" or kind == "Q" and (i and "looking" or "asked")
+    if minute and what then minute[what] = minute[what] + 1 end
     Heard(kind, fields, sender, key, i)
 end)
+
+--------------------------------------------------------------------------------
+-- What came of each minute you advertised, to see why riders stay away
+--------------------------------------------------------------------------------
+
+local MINUTES = 1440         -- of them are kept
+
+local function Write(line)
+    local record = addon.db.summons.record
+    record[#record + 1] = line
+    while #record > MINUTES do table.remove(record, 1) end
+end
+
+-- One line a minute: when, the seconds you were AFK, busy or not, channels live and
+-- joined, offers sent and come back, requests, riders who asked you and who asked a
+-- whole channel, drivers open here, your price, and what the game last said to a
+-- message it didn't take.
+local function Record()
+    if not Summons:IsOpen() then
+        minute = nil
+        return
+    end
+    minute = minute or { seconds = 0, afk = 0, sent = 0, back = 0, requests = 0, asked = 0, looking = 0, refused = "" }
+    minute.seconds = minute.seconds + 1
+    if addon.Wuber:IsAFK() then minute.afk = minute.afk + 1 end
+    if minute.seconds < 60 then return end
+    local live, here = net:Live(), 0
+    for _, row in ipairs(addon.Wuber.rows or {}) do
+        if not row.mine and row.state == "open" then here = here + 1 end
+    end
+    Write(table.concat({ time(), minute.afk, Summons:IsBusy() and "busy" or "open", live.live, live.joined, minute.sent,
+        minute.back, minute.requests, minute.asked, minute.looking, here, addon.db.summons.price, minute.refused }, ","))
+    minute = nil
+end
 
 --------------------------------------------------------------------------------
 -- What Summons.lua calls
@@ -989,6 +1110,7 @@ function net:Tick(now)
     LookAtBooking(now)
     TellChange(now)
     Flush(now)
+    Record()
     for key, at in pairs(whispered) do
         if now - at > NOT_THERE then whispered[key] = nil end
     end
@@ -1009,6 +1131,11 @@ function stand.Settings()
 end
 
 function stand.DestHere() return Summons:Here() end
+
+-- What riders heard of you last.
+function stand.Mod(name)
+    if name == "Net.Beacons" then return { LastSaid = function() return echo end } end
+end
 
 -- One spelling for a place; the rides counted so far are kept under it.
 function stand.NormPlace(name)
@@ -1096,6 +1223,7 @@ end
 function stand.channels.indexOf(name) return index[name:lower()] end
 function stand.channels.refuses(name) return refused[index[name:lower()]] == true end
 function stand.channels.Speaks(i) return Summons:IsOpen() and said[i] ~= nil end
+function stand.channels.Post(i) return posts[i] end
 function stand.channels.Trying(i) return try ~= nil and try.i == i end
 
 --------------------------------------------------------------------------------
@@ -1133,6 +1261,7 @@ addon:Listen("LOGIN", function()
         index[names[i]:lower()] = i
     end
     loadedAt, tokensAt = GetTime(), GetTime()
+    Write(time() .. ",loaded")
     addon.Wuber.stand = stand
     C_ChatInfo.RegisterAddonMessagePrefix(PREFIX)
     -- The chat says nothing of joining and leaving them.

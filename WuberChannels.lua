@@ -57,7 +57,8 @@ local THROTTLED = 60   -- seconds without one once the game refused one
 local STALE = 600      -- seconds until what your Wuber said is too old to repeat
 local ECHO = 30        -- seconds your own message has to come back in
 local BREAK = 110      -- seconds closed after which opening counts as anew
-local ORIGIN = 1800    -- seconds a rider heard on a channel is taken to come from there
+local ORIGIN = 7200    -- seconds a rider heard on a channel is taken to come from there: they stay until they log out
+local ALSO = 1800      -- seconds between two channels a rider was heard on, if they are on both
 local ASKED = 6        -- seconds a click in the list of chat channels has to work
 local HEARD = 600      -- seconds a player or a question heard on a channel counts there
 local LISTED = 660     -- seconds Wuber lists a driver it heard on a channel
@@ -947,6 +948,27 @@ function Wuber:From(rider)
     return self.ChannelWord(request.key), request.extra
 end
 
+-- The channels a rider was heard on lately, as words: first the one their request
+-- counts for. Empty for somebody who only whispered.
+function Wuber:ChannelsOfRider(rider)
+    local walk, found, out, now = Walk(), {}, {}, GetTime()
+    if not walk then return out end
+    local request = requests[rider]
+    local own = request and request.key or Origin(rider, now)
+    local latest = 0
+    for _, data in pairs(channels) do latest = math.max(latest, data.players[rider] or 0) end
+    for key, data in pairs(channels) do
+        local at = data.players[rider]
+        if key ~= own and at and now - at <= ORIGIN and latest - at <= ALSO then
+            found[#found + 1] = { key = key, at = key ~= STOP and walk.indexOf(key) or math.huge }
+        end
+    end
+    table.sort(found, function(a, b) return a.at < b.at end)
+    if own then table.insert(found, 1, { key = own }) end
+    for i, channel in ipairs(found) do out[i] = Wuber.ChannelWord(channel.key) or "Stop" end
+    return out
+end
+
 --------------------------------------------------------------------------------
 -- Riders with and without extra channels
 --------------------------------------------------------------------------------
@@ -1054,7 +1076,7 @@ function Wuber:Channels()
         elseif list[key] == false or data.full or walk.refuses(name) then
             state = "full"
         end
-        local from, refusedAt = addon.db.wuber.from[key], RefusedAt(key)
+        local from, refusedAt, post = addon.db.wuber.from[key], RefusedAt(key), stand and list[key] and walk.Post(i) or nil
         out[#out + 1] = {
             name = name,
             word = Wuber.ChannelWord(name) or name,
@@ -1065,6 +1087,9 @@ function Wuber:Channels()
             tried = data.last or refusedAt > 0 and now - (time() - refusedAt) or nil,
             old = state == "speaking" and OldFor(key, now) or nil,
             echoed = list[key] and data.echoed and now - data.echoed or nil,
+            posted = post and post.at and now - post.at or nil, -- seconds since an offer of yours went out there ...
+            failed = post and post.failed and now - post.failed or nil, -- ... and since one failed
+            why = post and post.why or nil,
             players = players,
             asks = asks,
             requests = from and from.requests or 0,

@@ -16,13 +16,13 @@ local UI, Flat, Summons = addon.UI, addon.Flat, addon.Summons
 local C = Flat.colors
 
 local PAD = 16
-local LEFT, RIGHT, HEIGHT = 332, 588, 640
+local LEFT, RIGHT, HEIGHT = 332, 588, 656
 local INNER = LEFT - 2 * PAD
 local HEAD = 44
 local BIG_TOP, BIG_HEIGHT = 48, 44
 local OFFER_TOP, OFFER_HEIGHT = BIG_TOP + BIG_HEIGHT + 10, 78
 local RIDERS_TOP = OFFER_TOP + OFFER_HEIGHT + 14
-local RIDER_HEIGHT, RIDER_ROWS = 28, 4
+local RIDER_HEIGHT, RIDER_ROWS = 32, 4
 local CHANNELS_TOP = RIDERS_TOP + 24 + RIDER_HEIGHT * RIDER_ROWS + 12
 local CHIP_WIDTH, CHIP_HEIGHT, CHIP_GAP, CHIP_COLUMNS = 46, 32, 4.8, 6 -- the channels
 local DRIVERS_TOP = CHANNELS_TOP + 20 + 2 * CHIP_HEIGHT + CHIP_GAP + 14
@@ -57,7 +57,8 @@ Summons.ReadPrice = Price
 -- The big button
 --------------------------------------------------------------------------------
 
-local LABELS = { accept = "Accept %s", summon = "Summon %s", trade = "Trade %s", invite = "Invite %s", remove = "Remove %s" }
+local LABELS = { accept = "Accept %s", summon = "Summon %s", trade = "Trade %s", invite = "Invite %s", remove = "Remove %s",
+    raid = "Convert to raid" }
 
 local function Same(a, b) return a and b and a.kind == b.kind and a.ride == b.ride end
 
@@ -91,7 +92,7 @@ local function DrawBig()
     Arm(shown)
     big:SetEnabled(shown ~= nil)
     if shown then
-        local what = shown.kind == "accept" and Money(Summons:Trade().money) or First(shown.ride.name)
+        local what = shown.kind == "accept" and Money(Summons:Trade().money) or shown.ride and First(shown.ride.name)
         big:SetText(LABELS[shown.kind]:format(what))
     else
         big:SetText(Idle())
@@ -99,7 +100,7 @@ local function DrawBig()
 end
 
 local function BigTip(tip)
-    if not shown then return end
+    if not shown or not shown.ride then return end
     tip:Title(shown.ride.name)
     local leaving = {}
     for _, ride in ipairs(shown.leaving or {}) do leaving[#leaving + 1] = First(ride.name) end
@@ -128,6 +129,7 @@ local function CreateBig()
         if step and step.kind == "summon" then Summons:Clicked(step.ride) end
         if step and step.kind == "invite" then Summons:Accept(step.ride) end
         if step and step.kind == "trade" then Summons:OpenTrade(step.ride) end
+        Summons:MakeRaid(true)
         Draw()
     end)
     Flat.Hover(big, BigTip)
@@ -170,6 +172,11 @@ local function OnPrice(text)
 end
 
 local function LiveTip(tip)
+    local avoid = Summons:IsOpen() and addon.Wuber.returns
+    if avoid then
+        tip:Title("Avoid for " .. Clock(math.max(0, addon.Wuber.returnsUntil - GetTime())))
+        for _, name in ipairs(avoid) do tip:Line(name) end
+    end
     tip:Title("Active players")
     for _, channel in ipairs(addon.Wuber:Channels() or {}) do
         if channel.state == "speaking" or channel.state == "in" then
@@ -195,8 +202,11 @@ local function DrawLive()
     if Summons:Blocked() then
         text = "Requires Wuber off"
     elseif open then
-        local live = Summons.Wuber:Live()
-        if Summons:IsBusy() then
+        local live, mine = Summons.Wuber:Live(), addon.Wuber.mine
+        if mine and mine.roaming then
+            local left = mine.roaming - GetTime()
+            text, color = left > 0 and "Paused " .. Clock(left) or "Paused", C.bad
+        elseif Summons:IsBusy() then
             text, color = "Busy", C.bad
         elseif live.joined == 0 then
             text, color = "Joining", C.warn
@@ -307,6 +317,8 @@ local function OnRiderClick(row)
     Flat.Menu(row, items)
 end
 
+local function ChannelsOf(ride) return addon.Wuber.ChannelsOfRider and addon.Wuber:ChannelsOfRider(ride.key) or {} end
+
 local function RiderTip(tip, row)
     local ride = row.data.ride
     if not ride then return end
@@ -314,6 +326,8 @@ local function RiderTip(tip, row)
     if ride.said then tip:Line('"' .. ride.said .. '"') end
     if ride.fails > 0 then tip:Row("Failed summons", tostring(ride.fails)) end
     tip:Row(ride.over and ride.note or STATES[ride.state], addon.Age(GetTime() - ride.at), C.soft)
+    local channels = ChannelsOf(ride)
+    if channels[1] then tip:Row(channels[2] and "Channels" or "Channel", table.concat(channels, ", ")) end
 end
 
 local function MakeRider(row)
@@ -323,8 +337,9 @@ local function MakeRider(row)
     row.price = Flat.Text(row, 12, nil, "RIGHT")
     row.price:SetPoint("RIGHT", -8, 0)
     row.state = Flat.Text(row, 11)
-    row.state:SetPoint("LEFT", 152, 0)
     row.state:SetPoint("RIGHT", row.price, "LEFT", -6, 0)
+    row.channel = Flat.Text(row, 10, C.dim)
+    row.channel:SetPoint("LEFT", 152, -7)
     row.go = Flat.Button(row, "", 66, 22, "primary", function()
         local data = row.data
         if data.ride then Summons:Accept(data.ride) else Summons:AddMember(data.key) end
@@ -343,6 +358,10 @@ local function DrawRider(row, data)
     row.go:SetText(ride and "Invite" or "Summon")
     row.go:SetKind(ride and "primary" or "soft")
     row.price:SetText((asks or ride.over) and "" or Money(ride.price))
+    -- The channel stands under the state, which has the middle without one.
+    local channels = ride and ChannelsOf(ride) or {}
+    row.channel:SetText((channels[1] or "") .. (channels[2] and " +" .. #channels - 1 or ""))
+    row.state:SetPoint("LEFT", 152, channels[1] and 6 or 0)
     if not ride then
         row.state:SetText("In group")
         row.state:SetTextColor(unpack(C.dim))
