@@ -57,11 +57,14 @@ local AGAIN = 300            -- seconds until the other drivers say theirs again
 local GAP = 5                -- seconds between two offers on the same channel
 local LOST = 10              -- seconds in which your own offer comes back; else it goes again, each time after twice as long
 local CHANNEL_GAP = 2        -- seconds between two messages on any channel
-local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send
+local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send; whispers don't count outside instances, and have
+local WHISPERS = 3           -- a second of their own there, until the game refuses one
+local SHARED = 600           -- seconds after that in which they count as well
 local THROTTLED = 10         -- seconds without a message once the game refused one; for a single channel it took too much
                              -- on, twice as long each time, up to REST
 local REST = 60
-local TRIES = 3              -- how often a message that isn't an offer is tried on such a channel
+local TRIES = 3              -- how often a message that isn't an offer is tried while the game throttles it
+local STALE = 15             -- seconds after which a rider has given up on your answer
 local SUMMON_TIME = 20       -- seconds a summon of yours takes, as riders are told; Wuber drops less
 local MOST_SERVED = 99999    -- a higher count is no count to Wuber
 local ASKED_AGAIN = 10       -- seconds in which a rider gets the same offer only once
@@ -98,8 +101,9 @@ local heard = {}             -- [i] = { [driver key] = when they said they're op
 local refused = {}           -- [i] = true: turned you away since you logged in
 local try                    -- the channel being joined: { i, at }
 local lastTry, loadedAt = -TRY_EVERY, 0
-local outbox = {}            -- messages to go: { text, kind, to, about }
-local tokens, tokensAt = BURST, 0
+local outbox = {}            -- messages to go: { text, kind, to, about, rank, at }
+local tokens, whispers, tokensAt = BURST, BURST, 0
+local sharedTill = 0
 local quietTill, lastOnChannel = 0, -CHANNEL_GAP
 local answered = {}          -- [rider key] = { address, asked, at, what, stands, gone }: riders who asked you by whisper,
                              -- your last offer to them, and what they believe of you, see Stands
@@ -399,20 +403,25 @@ end
 
 local STOPPED = Message("X")
 
+-- What goes first when more waits than the game lets through: your offers, one in a
+-- while, then your riders, the channels, and last the answers to all who only look.
+local OFFERS, RIDERS, CHANNELS, ANSWERS = 1, 2, 3, 4
+
 -- about: a message still waiting with the same word is replaced by this one.
--- first: it goes before all others to a channel.
-local function Send(text, kind, to, about, first)
-    for i, other in ipairs(outbox) do
+local function Send(text, kind, to, about, rank)
+    local now = GetTime()
+    for _, other in ipairs(outbox) do
         if about and other.about == about then
-            other.text = text
+            other.text, other.at = text, now
             return
         end
     end
-    local at = #outbox + 1
-    for i = first and #outbox or 0, 1, -1 do
-        if outbox[i].kind == "CHANNEL" then at = i end
-    end
-    table.insert(outbox, at, { text = text, kind = kind, to = to, about = about, offer = first })
+    rank = rank or kind == "CHANNEL" and CHANNELS or RIDERS
+    local at = 1
+    -- Of the answers the latest goes first: who asked just now still waits for it.
+    while outbox[at] and (outbox[at].rank < rank or outbox[at].rank == rank and rank ~= ANSWERS) do at = at + 1 end
+    table.insert(outbox, at, { text = text, kind = kind, to = to, about = about, rank = rank, at = now,
+        offer = rank == OFFERS })
 end
 
 local function Whisper(address, about, ...)
@@ -448,20 +457,26 @@ end
 
 local function Flush(now)
     tokens = math.min(BURST, tokens + (now - tokensAt) * PER_SECOND)
+    whispers = math.min(BURST, whispers + (now - tokensAt) * WHISPERS)
     tokensAt = now
     if now < quietTill then return end
     local joined
+    local shared = now < sharedTill or IsInInstance()
     local i = 1
-    while outbox[i] and tokens >= 1 do
+    while outbox[i] do
         local message = outbox[i]
-        local to, wait = message.to, false
+        local free = message.kind == "WHISPER" and not shared
+        local to, wait = message.to, (free and whispers or tokens) < 1
         if message.kind == "CHANNEL" then
             joined = joined or Joined()
             to = joined[message.to]
             local rest = rests[message.to]
-            wait = to ~= nil and (now - lastOnChannel < CHANNEL_GAP or rest ~= nil and now < rest.till)
+            wait = to ~= nil and (wait or now - lastOnChannel < CHANNEL_GAP or rest ~= nil and now < rest.till)
         end
-        if wait then
+        if message.rank == ANSWERS and now - message.at > STALE then
+            table.remove(outbox, i)
+            if minute then minute.dropped = minute.dropped + 1 end
+        elseif wait then
             i = i + 1
         else
             table.remove(outbox, i)
@@ -486,11 +501,13 @@ local function Flush(now)
                 end
                 if result == 3 or result == 8 or result == 11 then
                     -- Too many at once, or none in this fight: it goes again later.
-                    table.insert(outbox, i, message)
+                    if result ~= 11 then message.tries = (message.tries or 0) + 1 end
+                    if message.offer or (message.tries or 0) < TRIES then table.insert(outbox, i, message) end
+                    if free and result ~= 11 then sharedTill = now + SHARED end
                     quietTill = now + (result == 11 and LOCKED or THROTTLED)
                     return
                 end
-                tokens = tokens - 1
+                if free then whispers = whispers - 1 else tokens = tokens - 1 end
                 if message.kind == "WHISPER" then whispered[Key(to) or ""] = now end
                 if message.kind == "CHANNEL" then
                     lastOnChannel = now
@@ -646,7 +663,7 @@ local function Advertise(now)
     if due then
         if Unheard(due) and posts[due] and posts[due].at == said[due].at then posts[due].failed, posts[due].why = said[due].at, "Not delivered" end
         said[due] = { at = now, what = what, wait = Spread(), lost = Unheard(due) and math.min(said[due].lost * 2, net:Pace()) or LOST }
-        Send(text, "CHANNEL", due, "D" .. due, true)
+        Send(text, "CHANNEL", due, "D" .. due, OFFERS)
     end
 end
 
@@ -691,7 +708,7 @@ local function TellRider(key, rider, now)
     local text, what
     if Summons:IsOpen() then text, what = Offer() end
     rider.at, rider.what, rider.stands = now, what, Stands()
-    Send(text or STOPPED, "WHISPER", rider.address, "D:" .. key)
+    Send(text or STOPPED, "WHISPER", rider.address, "D:" .. key, ANSWERS)
 end
 
 local function Answer(address)
@@ -993,14 +1010,14 @@ end
 
 -- One line a minute: when, the seconds you were AFK, busy or not, channels live and
 -- joined, offers sent and come back, requests, riders who asked you and who asked a
--- whole channel, drivers open here, your price, and what the game last said to a
--- message it didn't take.
+-- whole channel, drivers open here, your price, what the game last said to a
+-- message it didn't take, and answers that came too late to be sent.
 local function Record()
     if not Summons:IsOpen() then
         minute = nil
         return
     end
-    minute = minute or { seconds = 0, afk = 0, sent = 0, back = 0, requests = 0, asked = 0, looking = 0, refused = "" }
+    minute = minute or { seconds = 0, afk = 0, sent = 0, back = 0, requests = 0, asked = 0, looking = 0, refused = "", dropped = 0 }
     minute.seconds = minute.seconds + 1
     if addon.Wuber:IsAFK() then minute.afk = minute.afk + 1 end
     if minute.seconds < 60 then return end
@@ -1009,7 +1026,8 @@ local function Record()
         if not row.mine and row.state == "open" then here = here + 1 end
     end
     Write(table.concat({ time(), minute.afk, Summons:IsBusy() and "busy" or "open", live.live, live.joined, minute.sent,
-        minute.back, minute.requests, minute.asked, minute.looking, here, addon.db.summons.price, minute.refused }, ","))
+        minute.back, minute.requests, minute.asked, minute.looking, here, addon.db.summons.price, minute.refused,
+        minute.dropped }, ","))
     minute = nil
 end
 
