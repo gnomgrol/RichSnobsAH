@@ -833,6 +833,11 @@ function addon:ToggleWuberPlaces()
     places.tabs:Select(places.period)
 end
 
+-- Closes in a fight, like the main window.
+addon:On("PLAYER_REGEN_DISABLED", function()
+    if places then places:Hide() end
+end)
+
 -- All rides at your place, and which part of them is yours.
 local function UpdateShare()
     local perHour, mine, rides

@@ -308,6 +308,11 @@ function addon:ShowHistory(itemID)
     frame.tabs:Select(frame.range)
 end
 
+-- Closes in a fight, like the main window.
+addon:On("PLAYER_REGEN_DISABLED", function()
+    if frame then frame:Hide() end
+end)
+
 -- The Buy or Sell tab moved on to another item: an open history shows it
 -- too, where it is.
 function addon:HistoryFollows(itemID)

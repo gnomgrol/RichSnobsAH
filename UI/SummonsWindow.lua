@@ -40,7 +40,7 @@ local big       -- the big button
 local shown     -- the step it shows, as Summons:Next gave it
 local armed     -- the step of the click under way
 local queued = false
-local back = false -- a fight kept the window from coming back at login
+local back = false -- the window comes back after the fight
 local Draw
 
 local Money = Flat.Money
@@ -132,13 +132,16 @@ local function CreateBig()
     Flat.Hover(big, BigTip)
 end
 
--- The last moment to change it: in a fight a click must do nothing.
+-- The last moment to change it: in a fight a click must do nothing, and the window
+-- is out of the way until it ends.
 addon:On("PLAYER_REGEN_DISABLED", function()
     if not big then return end
     if frame.moving then frame:Drop() end
     Arm(nil)
     big:Disable()
     big:SetText("In combat")
+    back = frame:IsShown()
+    frame:Hide()
 end)
 addon:On("PLAYER_REGEN_ENABLED", function() Draw() end)
 
