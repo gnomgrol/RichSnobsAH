@@ -484,6 +484,23 @@ local CHANNEL_STATES = { speaking = { "Advertising", C.good }, ["in"] = { "Joine
 
 local function Ago(seconds) return (seconds < 600 and Clock(seconds) or addon.Age(seconds)) .. " ago" end
 
+-- [how your price stands on a channel you're in] = the color of its frame
+local STANDS = { cheapest = C.good, shared = C.warn, undercut = C.bad }
+
+-- The cheapest other price on a channel, and that color.
+local function PriceOn(data)
+    local low, stands = Wuber:PriceOn(data.word)
+    return low, (data.state == "speaking" or data.state == "in") and STANDS[stands] or nil
+end
+
+-- Frames the card of a channel in it. Returns both, too.
+function Summons.MarkPrice(card, data)
+    local low, color = PriceOn(data)
+    card.ring:SetShown(color ~= nil)
+    if color then Flat.Tint(card.ring, color) end
+    return low, color
+end
+
 local function ChannelTip(tip, card)
     local data = card.data
     tip:Title(data.word)
@@ -502,6 +519,8 @@ local function ChannelTip(tip, card)
     if data.tried and data.state ~= "speaking" and data.state ~= "in" then
         tip:Row("Last try", addon.Age(GetTime() - data.tried) .. " ago")
     end
+    local _, color = PriceOn(data)
+    if color then tip:Row("You", Money(Wuber.mine.price), color, C.accent) end
     for _, driver in ipairs(Wuber:DriversOn(data.word)) do
         tip:Row(driver.name, Money(driver.price), driver.state == "open" and C.text or C.dim, C.lit)
     end
@@ -515,6 +534,8 @@ local function ChannelCard(page, i)
         card = Flat.Card(page.frame)
         card:SetSize(133, 62)
         card:SetPoint("TOPLEFT", column * 141, -row * 70)
+        card.ring = Flat.Shape(card, "ring8", C.line, 1, "ARTWORK")
+        card.ring:SetAllPoints()
         card.dot = Flat.Icon(card, "dot", 8)
         card.dot:SetPoint("TOPLEFT", 10, -14)
         card.word = Flat.Text(card, 12, nil, "LEFT", true)
@@ -583,11 +604,9 @@ function channels:Draw()
             and (data.echoed and "Live " .. Clock(data.echoed) or "Sending") or state[1])
         card.state:SetTextColor(unpack(data.trying and C.warn or data.state == "speaking" and not data.echoed and C.warn or state[2]))
         card.players:SetText(data.players > 0 and ("%d active"):format(data.players) or "")
-        local low
-        for _, driver in ipairs(Wuber:DriversOn(data.word)) do
-            if driver.state == "open" then low = math.min(low or driver.price, driver.price) end
-        end
+        local low, color = Summons.MarkPrice(card, data)
         card.price:SetText(low and Money(low) or "")
+        card.price:SetTextColor(unpack(color or C.text))
         -- A price with copper leaves no room for the word.
         if low and card.players:GetStringWidth() + card.price:GetStringWidth() > card:GetWidth() - 24 then
             card.players:SetText(tostring(data.players))

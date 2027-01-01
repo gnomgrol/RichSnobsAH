@@ -800,6 +800,23 @@ local function Standing(rows, mine)
     return mine.price > price and "shared" or "cheapest"
 end
 
+-- The price of the cheapest open driver here on a channel, by its word, and how yours
+-- stands against it: "cheapest" when nobody asks less, "shared" when somebody does but
+-- you still share riders there, "undercut" when you don't. Nil when none is known.
+function Wuber:PriceOn(word)
+    local mine, low, first = self.mine, nil, false
+    for _, row in ipairs(self:DriversOn(word)) do
+        if row.state == "open" then
+            low = math.min(low or row.price, row.price)
+            first = first or row.hour
+        end
+    end
+    if not low or not mine then return low end
+    if first and not mine.hour then return low, "undercut" end
+    if mine.price <= low or mine.hour and not first then return low, "cheapest" end
+    return low, mine.price > ShareLimit(low) and "undercut" or "shared"
+end
+
 -- The order riders get drivers in. Those in WUBER HOUR go before the price is
 -- looked at.
 local function Before(a, b)

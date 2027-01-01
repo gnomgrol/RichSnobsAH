@@ -31,6 +31,8 @@ local PRICE_WIDTH = 60 -- of a driver's price, so that the rides beside it line 
 local ACCEPT_X = -68 -- the middle of the game's Accept, from the middle of the screen
 local DEBT_HEIGHT = 56 -- who didn't pay: over the first row of the channels
 local AFK_SOON = 60                 -- seconds before it in which the time until AFK is red
+local FEW_SHARDS = 5
+local SHARD_COLOR = { 0.78, 0.5, 1 }
 
 local STATES = { asks = "Asking", queued = "In line", invited = "Invited", waiting = "To summon", casting = "Summoning",
     offered = "Summon sent", landed = "Not paid", paid = "Paid" }
@@ -469,6 +471,8 @@ local function Chip(i)
         chip:SetSize(CHIP_WIDTH, CHIP_HEIGHT)
         chip:SetPoint("TOPLEFT", PAD + (i - 1) % CHIP_COLUMNS * (CHIP_WIDTH + CHIP_GAP),
             -CHANNELS_TOP - 20 - math.floor((i - 1) / CHIP_COLUMNS) * (CHIP_HEIGHT + CHIP_GAP))
+        chip.ring = Flat.Shape(chip, "ring5", C.line, 1, "ARTWORK")
+        chip.ring:SetAllPoints()
         chip.word = Flat.Text(chip, 11, nil, "CENTER", true)
         chip.word:SetPoint("TOP", 0, -4)
         chip.players = Flat.Text(chip, 10, C.soft, "CENTER")
@@ -493,6 +497,7 @@ local function DrawChannels()
         chip.word:SetTextColor(unpack(CHIP_COLORS[channel.state] or C.dim))
         chip.players:SetText(joined and tostring(channel.players) or channel.state == "full" and "Full" or "-")
         chip.players:SetTextColor(unpack(joined and C.text or C.dim))
+        Summons.MarkPrice(chip, channel)
         chip:Show()
     end
     for i = #channels + 1, #frame.chips do frame.chips[i]:Hide() end
@@ -554,6 +559,13 @@ local function DrawAFK()
     frame.afk:SetTextColor(unpack(soon and C.bad or C.dim))
 end
 
+local function DrawShards()
+    local count = Summons:Shards()
+    frame.shard:SetShown(count ~= nil)
+    frame.shards:SetText(count or "")
+    frame.shards:SetTextColor(unpack(count == 0 and C.bad or count and count <= FEW_SHARDS and C.warn or C.dim))
+end
+
 local function DrawPage()
     if addon.db.summons.small then return end
     Summons.Pages[frame.tabs.selected]:Draw()
@@ -573,6 +585,7 @@ local function DrawNow()
     DrawDebt()
     DrawLive()
     DrawAFK()
+    DrawShards()
     DrawChannels()
     DrawDrivers()
 
@@ -683,6 +696,16 @@ local function Create()
     local title = Flat.Text(frame, 15, nil, "LEFT", true)
     title:SetPoint("TOPLEFT", PAD, -15)
     title:SetText("Summons")
+    frame.shard = Flat.Icon(frame, "shard", 14, { 1, 1, 1 })
+    -- The game doesn't know a new picture before its next start: a diamond until then.
+    if not frame.shard:GetTextureFileID() then
+        frame.shard:Hide()
+        frame.shard = Flat.Text(frame, 12, SHARD_COLOR)
+        frame.shard:SetText("◆")
+    end
+    frame.shard:SetPoint("LEFT", title, "RIGHT", 9, 0)
+    frame.shards = Flat.Text(frame, 11, C.dim)
+    frame.shards:SetPoint("LEFT", title, "RIGHT", 27, 0)
     frame.close = Flat.IconButton(frame, "close", 24, function() addon:ToggleSummons() end)
     frame.close:SetPoint("TOPRIGHT", -10, -10)
     frame.fold = Flat.IconButton(frame, "left", 24, function() Fold(not addon.db.summons.small) end)
@@ -774,6 +797,7 @@ addon:Listen("SUMMONS_TICK", function()
     if not frame or not frame:IsShown() then return end
     DrawLive()
     DrawAFK()
+    DrawShards()
     DrawChannels()
     if not addon.db.summons.small and Summons.Pages[frame.tabs.selected].ticks then DrawPage() end
     Flat.RefreshTip()

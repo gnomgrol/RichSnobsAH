@@ -932,6 +932,9 @@ local function Shards()
     return ok and Plain(count) or nil
 end
 
+-- How many summons your Soul Shards last for; nil if you are no Warlock.
+function Summons:Shards() return select(2, UnitClass("player")) == "WARLOCK" and Shards() or nil end
+
 function Summons:Casting() return cast and cast.ride end
 
 local function IsRitual(unit, spell) return Plain(unit) == "player" and Plain(spell) == RITUAL end
