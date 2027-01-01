@@ -69,6 +69,8 @@ local FEW = 3                -- drivers who answer such a question between them
 local LOOK_AGAIN = 300       -- seconds until you ask a channel who is there once more
 local GONE = 660             -- seconds without a word until riders forget a driver
 local LOCKED = 2             -- seconds until a message goes again that the game took from no addon
+local NOT_THERE = 10         -- seconds after a whisper in which the game may still say that nobody has that name
+local UNREACHED = 600        -- seconds a rider your whispers didn't reach isn't answered on a channel
 local BOOK_AGAIN = 8         -- seconds until you ask a driver once more who hasn't answered
 local BOOK_LASTS = 20        -- seconds a driver has to answer
 local BOOK_SILENT = 900      -- seconds without a word after which a booking is over
@@ -93,6 +95,8 @@ local tokens, tokensAt = BURST, 0
 local quietTill, lastOnChannel = 0, -CHANNEL_GAP
 local answered = {}          -- [rider key] = { address, asked, at, what, stands, gone }: riders who asked you by whisper,
                              -- your last offer to them, and what they believe of you, see Stands
+local whispered = {}         -- [their key] = when your last hidden whisper to them went out
+local unreached = {}         -- [their key] = when the game said that they aren't there
 local newRiders = {}         -- when you answered riders who asked a whole channel
 local looked = {}            -- [i] = when you asked this channel who is there
 local server                 -- your server's number
@@ -415,6 +419,7 @@ local function Flush(now)
                     return
                 end
                 tokens = tokens - 1
+                if message.kind == "WHISPER" then whispered[Key(to) or ""] = now end
                 if message.kind == "CHANNEL" then
                     lastOnChannel = now
                     if message.about then counts.sent = counts.sent + 1 end
@@ -632,6 +637,8 @@ end
 -- with more on it chance decides who answers.
 local function AskedByAll(address, i)
     local now, others = GetTime(), 0
+    local missed = unreached[Key(address) or ""]
+    if missed and now - missed < UNREACHED then return end
     while newRiders[1] and now - newRiders[1] >= ANSWERS_IN do table.remove(newRiders, 1) end
     if #newRiders >= NEW_RIDERS then return end
     for _, at in pairs(heard[i] or {}) do
@@ -641,6 +648,25 @@ local function AskedByAll(address, i)
     newRiders[#newRiders + 1] = now
     Answer(address)
 end
+
+-- Riders on other kinds of servers ask on the same channels, but no whisper gets
+-- to them, nor to who just logged out. The game says so in the chat each time,
+-- which is of no use to you when the whisper was a hidden one. Returns who it is
+-- about then.
+local NOBODY = type(ERR_CHAT_PLAYER_NOT_FOUND_S) == "string" and "^"
+    .. ERR_CHAT_PLAYER_NOT_FOUND_S:gsub("[%^%$%(%)%%%.%[%]%*%+%-%?]", "%%%0"):gsub("%%%%s", "(.+)") .. "$"
+
+local function Missed(text)
+    text = Plain(text)
+    local key = NOBODY and type(text) == "string" and Key(text:match(NOBODY))
+    local at = key and whispered[key]
+    return at and GetTime() - at < NOT_THERE and key or nil
+end
+
+addon:On("CHAT_MSG_SYSTEM", function(text)
+    local key = Missed(text)
+    if key then unreached[key] = GetTime() end
+end)
 
 --------------------------------------------------------------------------------
 -- The channels
@@ -845,6 +871,7 @@ addon:On("CHAT_MSG_ADDON", function(prefix, text, way, sender, _, _, _, channel)
         end
         return
     end
+    if way == "WHISPER" then unreached[key] = nil end
     local fields = { strsplit("~", text) }
     local kind, version = fields[1], tonumber(fields[2])
     if version ~= 1 then return end
@@ -946,6 +973,12 @@ function net:Tick(now)
     LookAtBooking(now)
     TellChange(now)
     Flush(now)
+    for key, at in pairs(whispered) do
+        if now - at > NOT_THERE then whispered[key] = nil end
+    end
+    for key, at in pairs(unreached) do
+        if now - at > UNREACHED then unreached[key] = nil end
+    end
 end
 
 --------------------------------------------------------------------------------
@@ -1102,6 +1135,7 @@ addon:Listen("LOGIN", function()
             rider.gone = true
             return true
         end)
+        AddFilter("CHAT_MSG_SYSTEM", function(_, _, text) return Missed(text) ~= nil end)
     end
 end)
 
