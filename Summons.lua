@@ -65,7 +65,7 @@ local GONE = 660             -- seconds without a word until a driver is off the
 local ASK_AGAIN = 60         -- seconds until the same driver can be asked for a port again
 local RELOAD = 120           -- seconds in which a login counts as a /reload
 local RIDING = 600           -- the same for riders who were in your group: a lost connection takes longer
-local GROUP_BACK = 10        -- seconds after a login in which the game may not know your group yet
+local GROUP_BACK = 10        -- seconds in which the game may not know your group yet, after a login say
 local ASKS_LAST = 600        -- seconds until somebody you never invited is off the list
 local NEW_ANSWER = 15        -- seconds in which the game may still show their answer to an earlier summon
 local BESIDE = 0.05          -- of a map's width and height: closer drivers are at your place, whatever they call it
@@ -80,12 +80,14 @@ local AGAIN = { 4, 8, 15, 30, 30, 30 } -- seconds until somebody in another grou
 local PORT_OVER = 25         -- seconds the end of a booking stays to be read
 local STRAYS = 20            -- kept of those who asked for a place you weren't at
 Summons.LOWEST = 10000       -- riders with Wuber don't see a driver who asks less
+local HIGHEST = 99999999     -- more than the game lets anybody own is no offer
 
 local rides = {}             -- in the order they asked
 local BEFORE = { asks = true, queued = true, invited = true } -- the states of those who aren't in your group yet
 local lifts = {}             -- your clickers you want to summon: like a ride, but nobody pays or leaves
 local nets = {}              -- [name] = net
 local members = {}           -- [key] = { unit, name, class, online }: your group without you
+local nameless = false       -- whether somebody is in it whose name the game doesn't know yet
 local drivers = {}           -- [key] = the other sellers: { key, name, address, net, place, map, x, y, price, state,
                              -- riders, channel, heard }
 local prices = {}            -- [a price you asked before] = until when it still counts
@@ -220,8 +222,11 @@ end
 
 local function ReadGroup()
     wipe(members)
+    nameless = false
     for _, unit in ipairs(Units()) do
-        local name = UnitExists(unit) and not UnitIsUnit(unit, "player") and NameOf(unit)
+        local there = UnitExists(unit) and not UnitIsUnit(unit, "player")
+        local name = there and NameOf(unit)
+        if there and not name then nameless = true end
         if name then
             local _, class = UnitClass(unit)
             members[name:lower()] = { unit = unit, name = name, class = Plain(class),
@@ -232,12 +237,15 @@ end
 
 local function Leads() return not IsInGroup() or UnitIsGroupLeader("player") end
 
--- How many more fit into the group, those invited counted as in it.
+-- Whether a rider who was in your group isn't found in it.
+local function Missing(ride) return not members[ride.key] and (ride.inGroup or not BEFORE[ride.state]) end
+
+-- How many more fit into the group, those invited or missing counted as in it.
 function Summons:Seats()
     local taken = 1
     for _ in pairs(members) do taken = taken + 1 end
     for _, ride in ipairs(rides) do
-        if ride.state == "invited" and not members[ride.key] then taken = taken + 1 end
+        if ride.state == "invited" and not members[ride.key] or Missing(ride) then taken = taken + 1 end
     end
     return math.max(0, (IsInRaid() and 40 or 5) - taken)
 end
@@ -492,6 +500,7 @@ local function Seen()
     for _, ride in ipairs(rides) do
         if members[ride.key] then
             if BEFORE[ride.state] then Joined(ride) end
+            if ride.unseen then Draw() end
             ride.inGroup, ride.unseen = true, nil
         end
     end
@@ -555,10 +564,13 @@ function Summons:NoRider(key)
     Changed()
 end
 
+-- Your click takes them out of the group, before it does anything else.
 function Summons:Refuse(ride, reason)
     TellNo(ride, reason)
-    if members[ride.key] then
-        End(ride, "To remove")
+    ReadGroup()
+    if members[ride.key] and Leads() then
+        ride.out = true
+        if ride.state == "paid" then Draw() else End(ride, "To remove") end
     else
         Drop(ride)
         TellQueue()
@@ -633,11 +645,13 @@ function Summons:Unignore(name)
     Draw()
 end
 
--- What this request is to cost: your price, or the one they saw when it was
--- lower a moment ago. Nil when they offer less than either.
+-- What this request is to cost: what they offer, if that is your price or more, for
+-- they may have seen a higher one before; or less, if they saw that a moment ago.
+-- Nil when they offer less than either, your price when they name none.
 local function Fare(offered)
     local price = Settings().price
-    if not offered or offered >= price then return price end
+    if not offered or offered > HIGHEST then return price end
+    if offered >= price then return offered end
     local till = prices[offered]
     return till and GetTime() < till and offered or nil
 end
@@ -655,8 +669,8 @@ end
 
 -- who: { key, name, address, id, price, place, channel, sure, said, grouped }.
 -- sure: it can be nothing but a request; said: their words; grouped: they're in
--- another group and will ask again. Without a price they take yours, without a
--- place they come to yours.
+-- another group and will ask again. Without a price they take yours or keep to what
+-- they offered before, without a place they come to yours.
 function Summons:Request(net, who)
     if self:IsClicker(who.key) then
         -- One of yours says "inv".
@@ -673,10 +687,12 @@ function Summons:Request(net, who)
         Drop(ride)
         ride = nil
     end
+    local fare = Fare(who.price)
     if ride then
         -- Asked again, or by a second way, which may hear more of the ride.
         if who.id then ride.net, ride.id, ride.address = who.net, who.id, who.address end
         ride.channel, ride.said = who.channel or ride.channel, who.said or ride.said
+        if who.price and fare and ride.state ~= "landed" then ride.price, ride.offer = fare, fare end
         if who.grouped then
             if ride.state == "invited" or ride.state == "asks" then
                 ride.retry = nil
@@ -685,10 +701,9 @@ function Summons:Request(net, who)
         elseif ride.state == "asks" then
             -- Whoever had to leave a group has been taken before.
             local back = self:IsAway(who.key)
-            local fare = Fare(who.price)
             ride.retry = nil
             if not fare then return TellRide(ride, "Refuse", "price") end
-            ride.price = fare
+            ride.price = who.price and fare or math.max(fare, ride.offer or 0)
             Set(ride, "asks")
             if (open or back) and who.sure then self:Accept(ride) end
         elseif ride.state == "invited" and who.sure and GetTime() - ride.at >= ANSWERED then
@@ -708,13 +723,12 @@ function Summons:Request(net, who)
     end
     local elsewhere = who.place and self:Elsewhere(who.place)
     if elsewhere then return Stray(net, who, elsewhere) end
-    local fare = Fare(who.price)
     if not fare or #rides >= EVERYONE then
         if net.Refuse then net:Refuse(who, fare and "full" or "price") end
         return
     end
     ride = { said = who.said, key = who.key, name = who.name, address = who.address, id = who.id, net = who.net,
-        channel = who.channel, place = who.place, price = fare, paid = 0, fails = 0, trades = 0,
+        channel = who.channel, place = who.place, price = fare, offer = who.price and fare, paid = 0, fails = 0, trades = 0,
         state = "asks", at = GetTime(), late = late or nil }
     table.insert(rides, ride)
     asked = asked + 1
@@ -783,6 +797,15 @@ function Summons:AddMember(key)
     Changed()
 end
 
+-- The same for somebody who never asked. Only the leader can.
+function Summons:CanRemove() return Leads() end
+
+function Summons:RemoveMember(key)
+    self:AddMember(key)
+    local ride = self:Ride(key)
+    if ride then self:Refuse(ride) end
+end
+
 function Summons:Lift(key)
     for _, lift in ipairs(lifts) do
         if lift.key == key then return lift end
@@ -803,7 +826,7 @@ end
 
 -- One more summon for somebody who has had one, or came by themselves.
 function Summons:Again(ride)
-    ride.anyway, ride.walked, ride.over, ride.alerted = true, nil, nil, nil
+    ride.anyway, ride.walked, ride.over, ride.alerted, ride.out = true, nil, nil, nil, nil
     Settled(ride.key)
     Set(ride, "waiting")
 end
@@ -852,6 +875,12 @@ local function Judge(last)
     elseif last then
         Broke("No portal clicks")
     end
+end
+
+-- The big button has removed who was leaving. One the game keeps in your group all
+-- the same must not stop the others.
+function Summons:Removed(step)
+    for _, ride in ipairs(step.leaving) do ride.out = nil end
 end
 
 -- The big button is about to cast at them.
@@ -1067,7 +1096,7 @@ end
 function Summons:Next()
     ReadTrade()
     local busy = trade and trade.ride
-    local leaving, lines = {}, {}
+    local leaving, lines, out = {}, {}, nil
     if Leads() then
         for _, ride in ipairs(rides) do
             local member = ride.state == "paid" and members[ride.key]
@@ -1075,9 +1104,11 @@ function Summons:Next()
             if line and #table.concat(lines, "\n") + #line < 180 then
                 lines[#lines + 1] = line
                 leaving[#leaving + 1] = ride
+                out = out or ride.out and ride
             end
         end
     end
+    if out then return { kind = "remove", ride = out, macro = table.concat(lines, "\n"), leaving = leaving } end
     -- The ritual runs while you trade. One that just failed waits for the trade, or
     -- it would keep you from the money.
     -- Clickers go first, for the others need them at the portal.
@@ -1129,7 +1160,7 @@ addon:On("GROUP_ROSTER_UPDATE", function()
     Seen()
     for i = #rides, 1, -1 do
         local ride = rides[i]
-        if not members[ride.key] and not ride.unseen and (ride.inGroup or not BEFORE[ride.state]) then Left(ride) end
+        if Missing(ride) and not ride.unseen and not nameless then Left(ride) end
     end
     for i = #lifts, 1, -1 do
         if not members[lifts[i].key] then Drop(lifts[i]) end
@@ -1155,22 +1186,22 @@ addon:On("UNIT_NAME_UPDATE", function(unit)
     Draw()
 end)
 
--- After a login: riders who were in your group and aren't found in it for a while
--- have left.
+-- The game doesn't always say who joined or left, least of all around a login. So
+-- while you have riders the group is read again, and whoever stays missing has left.
 local function LookForGroup()
-    local missing = false
-    for _, ride in ipairs(rides) do missing = missing or ride.unseen ~= nil end
-    if not missing then return end
+    if not rides[1] and not nameless then return end
     ReadGroup()
     Seen()
     for i = #rides, 1, -1 do
         local ride = rides[i]
-        if ride.unseen then
-            ride.unseen = ride.unseen - 1
-            if ride.unseen <= 0 then Left(ride) end
+        if Missing(ride) then
+            ride.unseen = (ride.unseen or GROUP_BACK) - 1
+            if ride.unseen <= 0 then
+                Left(ride)
+                Changed()
+            end
         end
     end
-    Changed()
 end
 
 -- What the game says about an invite.
@@ -1440,6 +1471,7 @@ addon:Listen("LOGIN", function()
     for _, ride in ipairs(kept.rides or {}) do
         -- A ritual doesn't outlast it, and the game's clock runs on.
         if ride.state == "casting" then ride.state = "waiting" end
+        ride.at, ride.out = math.min(ride.at, GetTime()), nil
         -- Whoever was in your group stays until it is known who still is.
         local riding = ride.inGroup or not BEFORE[ride.state]
         ride.unseen = riding and GROUP_BACK or nil

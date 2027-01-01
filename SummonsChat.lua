@@ -29,8 +29,28 @@ for text in ("nvm,nevermind,never mind,cancel,no thanks,no ty,found one,got one"
 local net = {}
 local postedAt = -POST_AGAIN
 
--- Whether these words may ask for a summon; second, whether they do for sure.
-local function Asks(text)
+-- The price they name, in copper: "3g", "2g50", "1g 50s", "1.5 gold". Nil for none
+-- and for more than one.
+local function PriceIn(text)
+    text = text:lower()
+    local gold, silver = nil, 0
+    for number, unit, after in text:gmatch("(%d[%d%.,]*)%s*(%a+)()") do
+        number = tonumber((number:gsub(",", "."):gsub("%.$", "")))
+        if number and (unit == "g" or unit == "gold") then
+            if gold then return nil end
+            gold = number
+            local attached, rest = text:match("^(%d%d?)(%w?)", after)
+            if attached and rest == "" then silver = tonumber(attached) end
+        elseif number and gold and (unit == "s" or unit == "silver") then
+            silver = number
+        end
+    end
+    return gold and math.floor(gold * 10000 + silver * 100 + 0.5)
+end
+
+-- Whether these words may ask for a summon; second, whether they do for sure. offer:
+-- the price in them.
+local function Asks(text, offer)
     local asks, clear = false, true
     -- Their thanks, or somebody who sells as well.
     if text:find("^ty%f[%A]") or text:find("^thx") or text:find("^thank") or text:find("wts") or text:find("sell") then
@@ -39,8 +59,6 @@ local function Asks(text)
     for word in text:gmatch("[%a%+']+") do
         if WORDS[word] then asks = true elseif ELSE[word] then clear = false end
     end
-    local gold, silver = text:match("(%d+)%s*g%s*(%d*)")
-    local offer = gold and tonumber(gold) * 10000 + (tonumber(silver) or 0) * 100
     return asks, clear and (not offer or offer >= addon.db.summons.price)
 end
 
@@ -57,7 +75,8 @@ addon:On("CHAT_MSG_WHISPER", function(text, sender)
     local key = Key(sender)
     if type(text) ~= "string" or not key then return end
     local words = strtrim(text:lower():gsub("[%.!%?]+", ""))
-    local asks, sure = Asks(words)
+    local offer = PriceIn(text)
+    local asks, sure = Asks(words, offer)
     if ENOUGH[words] then
         Summons:Cancelled(net, key)
     elseif SURE[words] or asks or sure and Summons:IsAway(key) then
@@ -69,7 +88,9 @@ addon:On("CHAT_MSG_WHISPER", function(text, sender)
             addon:Fire("SUMMONS")
             return
         end
-        Summons:Request(net, { key = key, name = Person(sender), address = sender, said = text, place = PlaceIn(words),
+        -- Who offers less is yours to decide on, and what somebody has is no offer.
+        if offer and (offer < addon.db.summons.price or words:find("have") or words:find("got")) then offer = nil end
+        Summons:Request(net, { key = key, name = Person(sender), address = sender, said = text, place = PlaceIn(words), price = offer,
             sure = SURE[words] or sure or Summons:IsAway(key) })
     end
 end)

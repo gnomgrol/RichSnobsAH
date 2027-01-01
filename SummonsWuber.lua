@@ -55,6 +55,7 @@ local LATELY = 10800         -- seconds a channel that turned you away is tried 
 
 local AGAIN = 300            -- seconds until your offer is said again on a channel, a tenth more or less
 local GAP = 5                -- seconds between two offers on the same channel
+local LOST = 10              -- seconds in which your own offer comes back; else it goes again, each time after twice as long
 local CHANNEL_GAP = 2        -- seconds between two messages on any channel
 local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send
 local THROTTLED = 10         -- seconds without a message once the game refused one
@@ -85,7 +86,7 @@ local side                   -- "A" or "H"
 local warlock = false        -- whether you are one
 local names = {}             -- [i] = the channel's name
 local index = {}             -- [the name in lower case] = i
-local said = {}              -- [i] = { at, what, wait }: your last offer there
+local said = {}              -- [i] = { at, what, wait, lost }: your last offer there, lost = the seconds it has to come back in
 local heard = {}             -- [i] = { [driver key] = when they said they're open there }
 local refused = {}           -- [i] = true: turned you away since you logged in
 local try                    -- the channel being joined: { i, at }
@@ -359,7 +360,10 @@ local function Message(kind, ...)
     return table.concat(parts, "~"):sub(1, MOST)
 end
 
+local STOPPED = Message("X")
+
 -- about: a message still waiting with the same word is replaced by this one.
+-- first: it goes before all others to a channel.
 local function Send(text, kind, to, about, first)
     for i, other in ipairs(outbox) do
         if about and other.about == about then
@@ -367,7 +371,11 @@ local function Send(text, kind, to, about, first)
             return
         end
     end
-    table.insert(outbox, first and 1 or #outbox + 1, { text = text, kind = kind, to = to, about = about })
+    local at = #outbox + 1
+    for i = first and #outbox or 0, 1, -1 do
+        if outbox[i].kind == "CHANNEL" then at = i end
+    end
+    table.insert(outbox, at, { text = text, kind = kind, to = to, about = about, offer = first })
 end
 
 local function Whisper(address, about, ...)
@@ -422,6 +430,7 @@ local function Flush(now)
                 if message.kind == "WHISPER" then whispered[Key(to) or ""] = now end
                 if message.kind == "CHANNEL" then
                     lastOnChannel = now
+                    if message.offer and said[message.to] then said[message.to].at = now end
                     if message.about then counts.sent = counts.sent + 1 end
                 end
             end
@@ -537,25 +546,28 @@ end
 
 local function Spread() return AGAIN * (0.9 + math.random() * 0.2) end
 
--- Says your offer where it is due: new, or long ago.
+-- Says your offer where it is due: new, lost on the way, or long ago. Questions to
+-- the other drivers wait for it.
 local function Advertise(now)
     if now - lastOnChannel < CHANNEL_GAP then return end
     for _, message in ipairs(outbox) do
-        if message.kind == "CHANNEL" then return end
+        if message.offer then return end
     end
     local text, what = Offer()
     local due, oldest
+    local function Unheard(i) return said[i] ~= nil and (seen[i] or 0) < said[i].at end
     for i in pairs((Joined())) do
         local last = said[i]
         local since = last and now - last.at or math.huge
-        if since >= GAP and (not last or last.what ~= what or since >= last.wait) and (not oldest or since > oldest
+        if since >= GAP and (not last or last.what ~= what or since >= last.wait
+            or since >= last.lost and Unheard(i)) and (not oldest or since > oldest
             or since == oldest and i < due) then
             due, oldest = i, since
         end
     end
     if due then
-        said[due] = { at = now, what = what, wait = Spread() }
-        Send(text, "CHANNEL", due, "D" .. due)
+        said[due] = { at = now, what = what, wait = Spread(), lost = Unheard(due) and math.min(said[due].lost * 2, AGAIN) or LOST }
+        Send(text, "CHANNEL", due, "D" .. due, true)
     end
 end
 
@@ -600,7 +612,7 @@ local function TellRider(key, rider, now)
     local text, what
     if Summons:IsOpen() then text, what = Offer() end
     rider.at, rider.what, rider.stands = now, what, Stands()
-    Send(text or Message("X"), "WHISPER", rider.address, "D:" .. key)
+    Send(text or STOPPED, "WHISPER", rider.address, "D:" .. key)
 end
 
 local function Answer(address)
@@ -898,6 +910,10 @@ end
 
 function net:Open()
     addon.db.summons.sells[UnitGUID("player")] = true
+    -- Where nobody heard yet that you stopped, the offer says enough.
+    for i = #outbox, 1, -1 do
+        if outbox[i].text == STOPPED then table.remove(outbox, i) end
+    end
     wipe(said)
     wipe(seen)
     counts.sent, counts.looking, lookers = 0, 0, {}
@@ -908,7 +924,7 @@ function net:Close()
         if outbox[i].kind == "CHANNEL" then table.remove(outbox, i) end
     end
     for i in pairs((Joined())) do
-        if said[i] then Send(Message("X"), "CHANNEL", i) end
+        if said[i] then Send(STOPPED, "CHANNEL", i) end
     end
     wipe(said)
     wipe(seen)

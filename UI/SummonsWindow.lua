@@ -102,8 +102,8 @@ local function BigTip(tip)
     if not shown then return end
     tip:Title(shown.ride.name)
     local leaving = {}
-    for _, ride in ipairs(shown.kind == "summon" and shown.leaving or {}) do leaving[#leaving + 1] = First(ride.name) end
-    if #leaving > 0 then tip:Row("Removes", table.concat(leaving, ", ")) end
+    for _, ride in ipairs(shown.leaving or {}) do leaving[#leaving + 1] = First(ride.name) end
+    if #leaving > (shown.kind == "remove" and 1 or 0) then tip:Row("Removes", table.concat(leaving, ", ")) end
 end
 
 local function CreateBig()
@@ -124,6 +124,7 @@ local function CreateBig()
     big:SetScript("PostClick", function()
         local step = armed
         armed = nil
+        if step and step.leaving then Summons:Removed(step) end
         if step and step.kind == "summon" then Summons:Clicked(step.ride) end
         if step and step.kind == "invite" then Summons:Accept(step.ride) end
         if step and step.kind == "trade" then Summons:OpenTrade(step.ride) end
@@ -294,8 +295,13 @@ local function OnRiderClick(row)
     end
     Item("Add as clicker", function() Summons:AddClicker(data.name) end)
     Item("Whisper", function() Tell(ride and ride.address or data.name) end)
-    if ride and ride.state ~= "paid" then
-        Item(ride.inGroup and "Remove" or "Decline", function() Summons:Refuse(ride) end, C.bad)
+    local paid, inside = ride and ride.state == "paid", not ride or ride.inGroup
+    if inside and not Summons:CanRemove() and (paid or not ride) then
+        items[#items + 1] = { text = "Remove · Requires lead", click = function() end, off = true }
+    elseif not ride then
+        Item("Remove", function() Summons:RemoveMember(data.key) end, C.bad)
+    else
+        Item((paid or inside and Summons:CanRemove()) and "Remove" or "Decline", function() Summons:Refuse(ride) end, C.bad)
     end
     if ride then Item("Ignore", function() Summons:Ignore(ride.name) end, C.bad) end
     Flat.Menu(row, items)
@@ -336,7 +342,7 @@ local function DrawRider(row, data)
     row.go:SetShown(asks)
     row.go:SetText(ride and "Invite" or "Summon")
     row.go:SetKind(ride and "primary" or "soft")
-    row.price:SetText(asks and "" or Money(ride.price))
+    row.price:SetText((asks or ride.over) and "" or Money(ride.price))
     if not ride then
         row.state:SetText("In group")
         row.state:SetTextColor(unpack(C.dim))
