@@ -220,6 +220,8 @@ local function StateText()
     if mine.seats == 0 then return "Group full: other drivers go first", WHITE end
     if mine.riders > 0 then return "Free drivers go first while you have riders", WHITE end
     if Wuber.limit and mine.price > Wuber.limit then
+        local on, of = Wuber:SharedOn()
+        if on > 0 then return ("You share riders on %s channels"):format(on < of and ("%d of %d"):format(on, of) or "all"), WHITE end
         return ("Lower to %s to share riders"):format(addon.PlainMoney(Wuber.share)), RED
     end
     return "Open", WHITE

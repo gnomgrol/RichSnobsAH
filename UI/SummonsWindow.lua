@@ -32,6 +32,9 @@ local ACCEPT_X = -68 -- the middle of the game's Accept, from the middle of the 
 local DEBT_HEIGHT = 56 -- who didn't pay: over the first row of the channels
 local AFK_SOON = 60                 -- seconds before it in which the time until AFK is red
 local FEW_SHARDS = 5
+-- Seconds a rider has waited for a summon in your group: Wuber took its own driver for
+-- gone after the second.
+local LONG_WAIT, TOO_LONG = 180, 240
 local SHARD_COLOR = { 0.78, 0.5, 1 }
 
 local STATES = { asks = "Asking", queued = "In line", invited = "Invited", waiting = "To summon", casting = "Summoning",
@@ -342,6 +345,8 @@ local function MakeRider(row)
     row.state:SetPoint("RIGHT", row.price, "LEFT", -6, 0)
     row.channel = Flat.Text(row, 10, C.dim)
     row.channel:SetPoint("LEFT", 152, -7)
+    row.wait = Flat.Text(row, 10, nil, "RIGHT")
+    row.wait:SetPoint("RIGHT", -8, -7)
     row.go = Flat.Button(row, "", 66, 22, "primary", function()
         local data = row.data
         if data.ride then Summons:Accept(data.ride) else Summons:AddMember(data.key) end
@@ -349,6 +354,19 @@ local function MakeRider(row)
     row.go:SetPoint("RIGHT", -4, 0)
     row:SetScript("OnClick", OnRiderClick)
     Flat.Hover(row, RiderTip)
+end
+
+-- How long they have been waiting, under the price, which has the middle without it.
+local function DrawWait(row)
+    local ride = row.data.ride
+    local waits, inside
+    if ride then waits, inside = Summons:Waits(ride) end
+    row.wait:SetText(waits and Clock(waits) or "")
+    row.wait:SetTextColor(unpack(inside and (waits >= TOO_LONG and C.bad or waits >= LONG_WAIT and C.warn) or C.dim))
+    local up, left = waits and 6 or 0, ride and row.channel:GetText() ~= "" and 6 or 0
+    row.price:SetPoint("RIGHT", -8, up)
+    row.state:SetPoint("LEFT", 152, left)
+    row.state:SetPoint("RIGHT", row.price, "LEFT", -6, left - up)
 end
 
 local function DrawRider(row, data)
@@ -363,7 +381,7 @@ local function DrawRider(row, data)
     -- The channel stands under the state, which has the middle without one.
     local channels = ride and ChannelsOf(ride) or {}
     row.channel:SetText((channels[1] or "") .. (channels[2] and " +" .. #channels - 1 or ""))
-    row.state:SetPoint("LEFT", 152, channels[1] and 6 or 0)
+    DrawWait(row)
     if not ride then
         row.state:SetText("In group")
         row.state:SetTextColor(unpack(C.dim))
@@ -478,6 +496,7 @@ local function Chip(i)
         chip.players = Flat.Text(chip, 10, C.soft, "CENTER")
         chip.players:SetPoint("BOTTOM", 0, 4)
         Flat.Hover(chip, Summons.ChannelTip)
+        Summons.PriceCard(chip)
         frame.chips[i] = chip
     end
     return chip
@@ -537,6 +556,9 @@ local function DrawDrivers()
     frame.drivers:SetData(list, "No drivers here")
     frame.others:SetText(others > 0 and tostring(others) or "")
     frame.DrawPrices()
+    -- Prices with copper leave no room for it.
+    local buttons = frame.share:IsShown() and frame.match:GetWidth() + 6 + frame.share:GetWidth() + 6 or 0
+    frame.others:SetShown(frame.head:GetStringWidth() + 6 + frame.others:GetStringWidth() + buttons <= INNER)
 end
 
 --------------------------------------------------------------------------------
@@ -742,6 +764,7 @@ local function Create()
     local drivers = Flat.Text(frame, 12, C.soft, "LEFT", true)
     drivers:SetPoint("TOPLEFT", PAD, -DRIVERS_TOP)
     drivers:SetText("Drivers")
+    frame.head = drivers
     frame.others = Flat.Text(frame, 12, C.dim)
     frame.others:SetPoint("LEFT", drivers, "RIGHT", 6, 0)
     frame.match, frame.DrawPrices, frame.share = Summons.PriceButtons(frame, 92, 22, "soft")
@@ -799,6 +822,9 @@ addon:Listen("SUMMONS_TICK", function()
     DrawAFK()
     DrawShards()
     DrawChannels()
+    for _, row in ipairs(frame.riders.rows) do
+        if row:IsShown() and row.data then DrawWait(row) end
+    end
     if not addon.db.summons.small and Summons.Pages[frame.tabs.selected].ticks then DrawPage() end
     Flat.RefreshTip()
 end)

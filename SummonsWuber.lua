@@ -616,8 +616,8 @@ function net:SetName(text)
     return blocked
 end
 
-local function Offer()
-    local place, price = Summons:Place(), addon.db.summons.price
+local function Offer(price)
+    local place = Summons:Place()
     local map, x, y = Summons:Position()
     local kind, state = Kind(), Summons:IsBusy() and "busy" or "open"
     local text = Message("D", place, map, x and math.floor(x * 1000 + 0.5), y and math.floor(y * 1000 + 0.5), price,
@@ -646,16 +646,16 @@ local function Advertise(now)
     for _, message in ipairs(outbox) do
         if message.offer then return end
     end
-    local text, what = Offer()
-    local due, oldest
+    local due, oldest, text, what
     local function Unheard(i) return said[i] ~= nil and (seen[i] or 0) < said[i].at end
     for i in pairs((Joined())) do
         local last, rest = said[i], rests[i]
         local since = last and now - last.at or math.huge
-        if (not rest or now >= rest.till) and since >= GAP and (not last or last.what ~= what or since >= last.wait
+        local there, offer = Offer((Summons:PriceOn(WORDS[i])))
+        if (not rest or now >= rest.till) and since >= GAP and (not last or last.what ~= offer or since >= last.wait
             or since >= last.lost and Unheard(i)) and (not oldest or since > oldest
             or since == oldest and i < due) then
-            due, oldest = i, since
+            due, oldest, text, what = i, since, there, offer
         end
     end
     if due then
@@ -699,13 +699,13 @@ function net:Wishes()
 end
 
 -- What a rider has to know of you to ask for the right thing.
-local function Stands() return Summons:IsOpen() and Summons:Place() .. "~" .. addon.db.summons.price or "closed" end
+local function Stands(key) return Summons:IsOpen() and Summons:Place() .. "~" .. Summons:PriceFor(key) or "closed" end
 
 -- D, or X while you don't sell.
 local function TellRider(key, rider, now)
     local text, what
-    if Summons:IsOpen() then text, what = Offer() end
-    rider.at, rider.what, rider.stands = now, what, Stands()
+    if Summons:IsOpen() then text, what = Offer(Summons:PriceFor(key)) end
+    rider.at, rider.what, rider.stands = now, what, Stands(key)
     Send(text or STOPPED, "WHISPER", rider.address, "D:" .. key, ANSWERS)
 end
 
@@ -713,7 +713,7 @@ local function Answer(address)
     local key, now = Key(address), GetTime()
     if not key or not Summons:IsOpen() or Summons:IsIgnored(key) then return end
     local last = answered[key]
-    if last and last.what == select(2, Offer()) and now - last.at < ASKED_AGAIN then
+    if last and last.what == select(2, Offer(Summons:PriceFor(key))) and now - last.at < ASKED_AGAIN then
         last.asked = now
         return
     end
@@ -726,8 +726,9 @@ end
 -- nothing else waits; before, they came for the old place for minutes.
 local function TellChange(now)
     if outbox[1] then return end
-    local stands, next = Stands(), nil
+    local next
     for key, rider in pairs(answered) do
+        local stands = Stands(key)
         if now - rider.asked > ASKED_LATELY then
             answered[key] = nil
         elseif rider.stands ~= stands and not rider.gone and not Summons:Ride(key)
@@ -841,6 +842,20 @@ local STATES = { open = true, busy = true, paused = true }
 
 local function Whole(text) return tonumber(((text or ""):match("^%d%d?%d?%d?%d?$"))) end
 
+-- A driver may ask different prices on different channels, and the lowest counts.
+-- Returns it, and what they said where: [a channel's word] = { price, at }.
+local ONE_PRICE = 180
+
+local function PricesOf(before, price, i)
+    local on, now = {}, GetTime()
+    for word, said in pairs(before and before.on or {}) do
+        if now - said.at < ONE_PRICE then on[word] = said end
+    end
+    if i then on[WORDS[i]] = { price = price, at = now } end
+    for _, said in pairs(on) do price = math.min(price, said.price) end
+    return price, on
+end
+
 local function HeardOffer(address, key, fields, i)
     local price, hour = tonumber(fields[5]) or 0, fields[33] == "1"
     local kind, number = (fields[32] or ""):match("^(%u)(%d+)$")
@@ -860,7 +875,9 @@ local function HeardOffer(address, key, fields, i)
     local map, x, y = Whole(fields[2]), (Whole(fields[3]) or 0) / 1000, (Whole(fields[4]) or 0) / 1000
     local name, place, before = Person(address), Summons.Meant(fields[1], map, x, y), stand.drivers[key]
     local queue, ahead = tonumber(fields[13]) or 0, tonumber(fields[28]) or 0
-    stand.drivers[key] = { key = key, name = name, addr = address, dest = place, map = map, x = x, y = y, price = price,
+    local on
+    price, on = PricesOf(before, price, i)
+    stand.drivers[key] = { key = key, name = name, addr = address, dest = place, map = map, x = x, y = y, price = price, on = on,
         state = state, queue = queue, ahead = ahead, seats = tonumber(fields[9]), wuberHour = hour, heard = GetTime(),
         avgSummon = tonumber(fields[21]), rank = tonumber(fields[22]), speaksOn = tonumber(fields[27]),
         ver = fields[11] ~= "" and fields[11] or nil,

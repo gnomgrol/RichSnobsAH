@@ -105,7 +105,7 @@ local function Defaults()
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
-        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60,
+        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60, own = {},
             texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", thanks = "ty!", tip = "" } },
                            -- selling summons without Wuber (Summons.lua): price, copper;
                            -- clickers[place in lower case] = their names; rides and gold: how

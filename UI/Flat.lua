@@ -237,9 +237,9 @@ function Flat.Dress(button, kind, size, shape)
     button:SetMotionScriptsWhileDisabled(true)
     function button:SetText(text) self.label:SetText(text) end
     function button:GetText() return self.label:GetText() end
-    -- As wide as its text, but not below this.
-    function button:Fit(least)
-        self:SetWidth(math.max(least, math.ceil(self.label:GetUnboundedStringWidth()) + 16))
+    -- As wide as its text, and more beside it, but not below this.
+    function button:Fit(least, more)
+        self:SetWidth(math.max(least, math.ceil(self.label:GetUnboundedStringWidth()) + 16 + (more or 0)))
     end
     function button:SetKind(new)
         self.kind = new

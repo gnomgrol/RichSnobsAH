@@ -430,7 +430,47 @@ function Summons:SetPrice(price)
     if not price or price < Summons.LOWEST or price == settings.price then return end
     prices[settings.price] = GetTime() + OLD_PRICE
     settings.price = price
+    self.priced = (self.priced or 0) + 1
     Changed()
+end
+
+-- Your prices on single channels of the riders' addon: [a channel's word] = price.
+-- They count at the place you set them for.
+local function OwnPrices()
+    local own = Settings().own
+    return own.place == Summons:Place() and own.on or {}
+end
+
+-- What you ask on a channel, and whether that is a price of its own.
+function Summons:PriceOn(word)
+    local own = word and OwnPrices()[word]
+    return own or Settings().price, own ~= nil and own ~= Settings().price
+end
+
+-- price: nil for the one you ask everywhere else.
+function Summons:SetPriceOn(word, price)
+    local settings = Settings()
+    if price and price < Summons.LOWEST then return end
+    if price == settings.price then price = nil end
+    local before = OwnPrices()[word]
+    if price == before then return end
+    if settings.own.place ~= self:Place() then settings.own = { place = self:Place(), on = {} } end
+    prices[before or settings.price] = GetTime() + OLD_PRICE
+    settings.own.on[word] = price
+    self.priced = (self.priced or 0) + 1
+    Changed()
+end
+
+-- What a rider hears: the lowest of the channels they were heard on.
+function Summons:PriceFor(key, word)
+    local price = word and self:PriceOn(word)
+    if next(OwnPrices()) and addon.Wuber.ChannelsOfRider then
+        for _, on in ipairs(addon.Wuber:ChannelsOfRider(key)) do
+            local there = self:PriceOn(on)
+            price = math.min(price or there, there)
+        end
+    end
+    return price or Settings().price
 end
 
 -- nil for the place you're at.
@@ -575,7 +615,7 @@ local function Invite(ride, again)
 end
 
 local function Joined(ride)
-    ride.inGroup = true
+    ride.inGroup, ride.came = true, GetTime()
     Set(ride, "waiting")
     Summons:Note(("%s joined"):format(ride.name), "good")
     addon:Fire("SUMMONS_JOINED", ride)
@@ -732,16 +772,22 @@ function Summons:Unignore(name)
     Draw()
 end
 
--- What this request is to cost: what they offer, if that is your price or more, for
--- they may have seen a higher one before; or less, if they saw that a moment ago.
--- Nil when they offer less than either, your price when they name none.
-local function Fare(offered)
-    local price = Settings().price
+-- What a rider's request is to cost: what they offer, if that is your price or more, for
+-- they may have seen a higher one before; or less, if they saw that a moment ago or on
+-- another channel. Nil when they offer less than either, your price when they name none.
+local function Fare(key, offered)
+    local price = Summons:PriceFor(key)
     if not offered or offered > HIGHEST then return price end
-    if offered >= price then return offered end
+    if offered >= math.min(price, Settings().price) then return offered end
+    for _, own in pairs(OwnPrices()) do
+        if offered == own then return offered end
+    end
     local till = prices[offered]
     return till and GetTime() < till and offered or nil
 end
+
+-- Whether that is enough.
+function Summons:Takes(key, offered) return Fare(key, offered) ~= nil end
 
 -- Somebody who wants to a place you aren't at, for their addon still has you there
 -- or they mistook you. What they asked is kept, to see where that comes from.
@@ -774,7 +820,7 @@ function Summons:Request(net, who)
         Drop(ride)
         ride = nil
     end
-    local fare = Fare(who.price)
+    local fare = Fare(who.key, who.price)
     if ride then
         -- Asked again, or by a second way, which may hear more of the ride.
         if who.id then ride.net, ride.id, ride.address = who.net, who.id, who.address end
@@ -913,9 +959,18 @@ end
 
 -- One more summon for somebody who has had one, or came by themselves.
 function Summons:Again(ride)
+    if ride.over then ride.came = GetTime() end
     ride.anyway, ride.walked, ride.over, ride.alerted, ride.out, ride.kicked = true, nil, nil, nil, nil, nil
     Settled(ride.key)
     Set(ride, "waiting")
+end
+
+-- For how long a rider has been waiting for a summon, in seconds, and whether in your
+-- group already; nil when they don't.
+function Summons:Waits(ride)
+    if ride.state == "queued" then return GetTime() - ride.at, false end
+    if ride.state ~= "waiting" and ride.state ~= "casting" or ride.walked then return nil end
+    return GetTime() - (ride.came or ride.at), true
 end
 
 function Summons:MarkPaid(ride)
@@ -1573,6 +1628,7 @@ addon:Listen("LOGIN", function()
         -- A ritual doesn't outlast it, and the game's clock runs on.
         if ride.state == "casting" then ride.state = "waiting" end
         ride.at, ride.out, ride.kicked = math.min(ride.at, GetTime()), nil, nil
+        ride.came = ride.came and math.min(ride.came, GetTime())
         -- Whoever was in your group stays until it is known who still is.
         local riding = ride.inGroup or not BEFORE[ride.state]
         ride.unseen = riding and GROUP_BACK or nil

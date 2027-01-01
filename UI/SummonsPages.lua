@@ -110,10 +110,11 @@ local function DriverMenu(row)
     local data = row.data
     if data.mine then return end
     local mine, why = Wuber.mine, Wuber:AskBlock(data)
-    local differs = mine ~= nil and mine.price ~= data.price
+    local price = mine and Wuber.Against(data)
+    local differs = mine ~= nil and price ~= data.price
     Flat.Menu(row, {
-        { text = differs and ("%s to %s"):format(data.price < mine.price and "Lower" or "Raise", Money(data.price)) or "Same price",
-            off = not differs, click = function() Wuber:Match(data.price) end },
+        { text = differs and ("%s to %s"):format(data.price < price and "Lower" or "Raise", Money(data.price)) or "Same price",
+            off = not differs, click = function() Wuber:Match(data.price, data) end },
         { text = why and "Ask to go up: " .. why or "Ask to go up", off = why ~= nil,
             click = function() Wuber:AskUp(data.key) end },
         { text = "Whisper", click = function() Summons.Tell(data.address) end },
@@ -121,28 +122,59 @@ local function DriverMenu(row)
 end
 Summons.DriverMenu = DriverMenu
 
--- Two buttons that set your price: to the cheapest other driver's here, and to the
--- highest that still shares riders with them.
+-- Sets your price, after a menu when your channels call for different ones.
+local function PickPrice(button)
+    Wuber:Update() -- theirs may have changed a moment ago
+    local all, on = Wuber:PricesTo(button.least)
+    if not all or not Wuber.mine then return end
+    local own, same, low, high = false, true, math.huge, 0
+    for word in pairs(Wuber.live) do
+        local price, special = Summons:PriceOn(word)
+        own = own or special
+        same = same and price == (on and on[word] or Wuber.mine.price)
+    end
+    local function Everywhere()
+        Wuber:SetOwnPrices({})
+        Wuber:Match(all)
+    end
+    if not on then return Everywhere() end
+    for _, price in pairs(on) do low, high = math.min(low, price), math.max(high, price) end
+    Flat.Menu(button, {
+        { text = Money(all) .. " everywhere", on = not own and all == Wuber.mine.price, click = Everywhere },
+        { text = "Per channel, " .. (low < high and Money(low) or "up") .. " to " .. Money(high), on = same,
+            click = function() Wuber:SetOwnPrices(on) end },
+    })
+end
+
+-- Two buttons that set your price: to the cheapest other driver's, and to the highest
+-- that still shares riders with them.
 function Summons.PriceButtons(parent, width, height, kind)
-    local match = Flat.Button(parent, "", width, height, kind, function() Wuber:Match() end)
-    local share = Flat.Button(parent, "", width, height, kind, function()
-        Wuber:Update() -- theirs may have changed a moment ago
-        if Wuber.share then Wuber:Match(Wuber.share) end
-    end)
+    local match = Flat.Button(parent, "", width, height, kind, PickPrice)
+    local share = Flat.Button(parent, "", width, height, kind, PickPrice)
+    match.least = true
+    for _, button in ipairs({ match, share }) do
+        button.more = Flat.Icon(button, "down", 10, C.text)
+        button.more:SetPoint("RIGHT", -7, 0)
+    end
     share:SetPoint("RIGHT", match, "LEFT", -6, 0)
     Flat.Hover(match, function(tip) tip:Title("Cheapest other price") end)
     Flat.Hover(share, function(tip) tip:Title("Highest shared price") end)
-    local function Set(button, word, price)
+    local function Set(button, word)
         local mine = Wuber.mine
+        local price, several = Wuber:PricesTo(button.least)
+        local own = false
+        for word in pairs(Wuber.live or {}) do own = own or select(2, Summons:PriceOn(word)) end
         button:SetShown(price ~= nil and mine ~= nil)
         if not price or not mine then return end
         button:SetText(word .. " " .. Money(price))
-        button:Fit(width)
-        button:SetEnabled(price ~= mine.price and price >= Summons.LOWEST)
+        button.more:SetShown(several ~= nil)
+        button.label:SetPoint("RIGHT", several and -18 or -6, 0)
+        button:Fit(width, several and 12 or 0)
+        button:SetEnabled(several ~= nil or (own or price ~= mine.price) and price >= Summons.LOWEST)
     end
     return match, function()
-        Set(match, "Match", Wuber.lowest and Wuber.lowest.price)
-        Set(share, "Max", Wuber.share)
+        Set(match, "Match")
+        Set(share, "Max")
     end, share
 end
 
@@ -487,17 +519,61 @@ local function Ago(seconds) return (seconds < 600 and Clock(seconds) or addon.Ag
 -- [how your price stands on a channel you're in] = the color of its frame
 local STANDS = { cheapest = C.good, shared = C.warn, undercut = C.bad }
 
+local JOINED = { speaking = true, ["in"] = true }
+
 -- The cheapest other price on a channel, and that color.
 local function PriceOn(data)
     local low, stands = Wuber:PriceOn(data.word)
-    return low, (data.state == "speaking" or data.state == "in") and STANDS[stands] or nil
+    return low, JOINED[data.state] and STANDS[stands] or nil
 end
 
--- Frames the card of a channel in it. Returns both, too.
+-- Your price on the channel of a card.
+local function ChannelMenu(card)
+    local data = card.data
+    if not Wuber.stand or not JOINED[data.state] then return end
+    Wuber:Update()
+    local word, items = data.word, {}
+    local low, usual = Wuber:PriceOn(word), addon.db.summons.price
+    local price, own = Summons:PriceOn(word)
+    local listed = not own -- the usual one
+    local function Item(text, to)
+        listed = listed or to == usual
+        items[#items + 1] = { text = text .. " " .. Money(to), on = price == to, click = function()
+            Summons:SetPriceOn(word, to)
+            Wuber:Update()
+        end }
+    end
+    if low then
+        Item("Match", low)
+        if Wuber.MaxPrice(low) ~= low then Item("Max", Wuber.MaxPrice(low)) end
+    end
+    items[#items + 1] = { text = "Other price", on = own and price ~= low and not (low and price == Wuber.MaxPrice(low)), click = function()
+        Flat.Ask(card, word, UI.PlainMoney(price), function(text)
+            local to = Summons.ReadPrice(text)
+            if not to then return end
+            Summons:SetPriceOn(word, math.max(to, Summons.LOWEST))
+            Wuber:Update()
+        end)
+    end }
+    if not listed then Item("Usual price", usual) end
+    Flat.Menu(card, items)
+end
+
+-- Makes the card of a channel show how your price stands there and change it: a frame,
+-- and a dot where it is another than elsewhere.
+function Summons.PriceCard(card)
+    card.own = Flat.Icon(card, "dot", 6, C.accent)
+    card.own:SetPoint("TOPRIGHT", -3, -3)
+    card:EnableMouse(true)
+    card:SetScript("OnMouseUp", ChannelMenu)
+end
+
+-- Colors both. Returns the cheapest other price and its color.
 function Summons.MarkPrice(card, data)
     local low, color = PriceOn(data)
     card.ring:SetShown(color ~= nil)
     if color then Flat.Tint(card.ring, color) end
+    card.own:SetShown(JOINED[data.state] and select(2, Summons:PriceOn(data.word)) or false)
     return low, color
 end
 
@@ -520,9 +596,10 @@ local function ChannelTip(tip, card)
         tip:Row("Last try", addon.Age(GetTime() - data.tried) .. " ago")
     end
     local _, color = PriceOn(data)
-    if color then tip:Row("You", Money(Wuber.mine.price), color, C.accent) end
+    local price, own = Summons:PriceOn(data.word)
+    if color or own and JOINED[data.state] then tip:Row("You", Money(price), color or C.text, C.accent) end
     for _, driver in ipairs(Wuber:DriversOn(data.word)) do
-        tip:Row(driver.name, Money(driver.price), driver.state == "open" and C.text or C.dim, C.lit)
+        tip:Row(driver.name, Money(Wuber.Theirs(driver, data.word)), driver.state == "open" and C.text or C.dim, C.lit)
     end
 end
 Summons.ChannelTip = ChannelTip
@@ -547,6 +624,7 @@ local function ChannelCard(page, i)
         card.price = Flat.Text(card, 11, nil, "RIGHT")
         card.price:SetPoint("BOTTOMRIGHT", -8, 11)
         Flat.Hover(card, ChannelTip)
+        Summons.PriceCard(card)
         page.cards[i] = card
     end
     return card

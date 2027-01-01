@@ -70,8 +70,8 @@ local FEWEST_MOVES = 9    -- fewer never get you paused
 
 local said           -- what your Wuber tells riders now: dest, price, state, queue, ahead, seats, wuberHour; nil unlisted
 local prices = {}    -- [driver key] = { price, was, at }: their price, the one before and when it changed
-local told           -- the lowest price you were told of, or your own; nil starts anew
-local toldFor        -- your price then
+local told           -- the lowest price under yours you were told of; nil starts anew
+local toldFor        -- your prices then
 
 local HEARD = 300         -- seconds after the last word from any driver in which you still count as listening
 
@@ -734,6 +734,7 @@ local function Row(driver, known)
         address = driver.addr or driver.name,
         name = driver.name or driver.key,
         price = driver.price,
+        on = driver.on, -- what they ask on single channels
         order = order,
         settles = order > driver.price and known.was == order and known.at + SETTLE or nil,
         was = known.was,
@@ -782,22 +783,37 @@ local function ShareLimit(low)
     return math.max(low, math.min(from + 10000, math.floor(from * 1.5)))
 end
 
--- How your price stands against the other drivers here, open or busy: "alone";
+-- What you ask on a channel, by its word, and what somebody else does.
+local function Mine(word) return Wuber.stand and word and addon.Summons:PriceOn(word) or Wuber.mine.price end
+local function Theirs(row, word) return row.on and row.on[word] and row.on[word].price or row.price end
+
+Wuber.Theirs = Theirs
+
+-- Your price against another driver's: the highest on the channels both of you are on,
+-- and your usual one without any.
+function Wuber.Against(row)
+    local price
+    for _, word in ipairs(row.channels) do
+        if Wuber.live[word] then price = math.max(price or 0, Mine(word)) end
+    end
+    return price or Wuber.mine.price
+end
+
+-- How your prices stand against the other drivers here, open or busy: "alone";
 -- "cheapest", also with others at your price; "shared" when somebody asks less
 -- but you still share riders; "undercut" when you don't. nil in WUBER HOUR, as
 -- its price is a special one.
 local function Standing(rows, mine)
     if not mine or mine.hour then return nil end
-    local price
+    local stands = "alone"
     for _, row in ipairs(rows) do
         if not row.mine and STATE_ORDER[row.state] then
-            if row.hour then return "undercut" end
-            price = math.min(price or row.price, row.price)
+            local price = Wuber.Against(row)
+            if row.hour or price > ShareLimit(row.price) then return "undercut" end
+            stands = (price > row.price or stands == "shared") and "shared" or "cheapest"
         end
     end
-    if not price then return "alone" end
-    if mine.price > ShareLimit(price) then return "undercut" end
-    return mine.price > price and "shared" or "cheapest"
+    return stands
 end
 
 -- The price of the cheapest open driver here on a channel, by its word, and how yours
@@ -807,14 +823,49 @@ function Wuber:PriceOn(word)
     local mine, low, first = self.mine, nil, false
     for _, row in ipairs(self:DriversOn(word)) do
         if row.state == "open" then
-            low = math.min(low or row.price, row.price)
+            local price = Theirs(row, word)
+            low = math.min(low or price, price)
             first = first or row.hour
         end
     end
     if not low or not mine then return low end
     if first and not mine.hour then return low, "undercut" end
-    if mine.price <= low or mine.hour and not first then return low, "cheapest" end
-    return low, mine.price > ShareLimit(low) and "undercut" or "shared"
+    local price = Mine(word)
+    if price <= low or mine.hour and not first then return low, "cheapest" end
+    return low, price > ShareLimit(low) and "undercut" or "shared"
+end
+
+-- The highest price that shares riders with one who asks low, in full steps of 5s.
+function Wuber.MaxPrice(low) return math.floor(ShareLimit(low) / 500) * 500 end
+
+-- On how many of the channels you're in you share riders, and of how many. Riders mostly
+-- compare the drivers of their own channel: in a crowd their Wuber has no time to ask
+-- those it only hears of from others, and a booking leaves them out.
+function Wuber:SharedOn()
+    local on, of = 0, 0
+    for word in pairs(self.live) do
+        local _, stands = self:PriceOn(word)
+        of = of + 1
+        if stands ~= "undercut" then on = on + 1 end
+    end
+    return on, of
+end
+
+-- What to ask so that riders are shared with the others here, or with least, so that
+-- nobody is cheaper: the price that does it everywhere, and when channels allow another
+-- one, those of all channels with other drivers: [a channel's word] = price.
+function Wuber:PricesTo(least)
+    local all, on, differs = self.share, {}, false
+    if least then all = self.lowest and self.lowest.price end
+    if not all or not self.stand or self.mine and self.mine.hour then return all end
+    for word in pairs(self.live) do
+        local low = self:PriceOn(word)
+        if low then
+            on[word] = least and low or Wuber.MaxPrice(low)
+            differs = differs or on[word] ~= all
+        end
+    end
+    return all, differs and on or nil
 end
 
 -- The order riders get drivers in. Those in WUBER HOUR go before the price is
@@ -830,16 +881,23 @@ end
 -- Tells you when the cheapest price here falls under yours. What was so
 -- before you opened, or before you changed your price, is no news.
 local function CheckUndercut()
-    local mine, low = Wuber.mine, Wuber.lowest
+    local mine, low = Wuber.mine, nil
     if not mine or mine.state ~= "open" then
         told = nil
         return
     end
-    if toldFor ~= mine.price then told, toldFor = nil, mine.price end
-    local price = math.min(low and low.price or mine.price, mine.price)
+    local yours = mine.price .. "~" .. (addon.Summons.priced or 0)
+    if toldFor ~= yours then told, toldFor = nil, yours end
+    for _, row in ipairs(Wuber.rows) do
+        if not row.mine and STATE_ORDER[row.state] and not row.hour and row.price < Wuber.Against(row)
+            and (not low or row.price < low.price) then
+            low = row
+        end
+    end
+    local price = low and low.price or math.huge
     if told and price < told and addon.db.wuber.alert then
         local effect = "goes ahead of you"
-        if mine.price <= ShareLimit(price) then
+        if Wuber.Against(low) <= ShareLimit(price) then
             effect = "you still share riders"
         end
         Alert(("%s undercut you: %s (%s)"):format(low.name, addon.Money(price, true), effect), UNDERCUT_SOUND)
@@ -928,10 +986,14 @@ function Wuber:Update()
         row.channels = self.ChannelsOf and self:ChannelsOf(key) or {}
     end
 
+    self.live = {} -- [the word of a channel you're in] = true
+    for _, channel in ipairs(self.Channels and self:Channels() or {}) do
+        if channel.state == "speaking" or channel.state == "in" then self.live[channel.word] = true end
+    end
     self.rows, self.place, self.mine, self.lowest = rows, place, mine, lowest
     self.limit, self.sharing, self.ahead = limit, sharing, ahead
-    -- What you can ask and still share riders with them, in full steps of 5s.
-    self.share = theirs and math.floor(ShareLimit(theirs) / 500) * 500 or nil
+    -- What you can ask and still share riders with all of them.
+    self.share = theirs and Wuber.MaxPrice(theirs) or nil
     self.waiting, self.elsewhere = waiting, elsewhere
     self.standing = Standing(rows, mine)
     CheckUndercut()
@@ -939,10 +1001,18 @@ function Wuber:Update()
     addon:Fire("WUBER")
 end
 
--- Sets your price, up or down: to this one, or to the cheapest other
--- driver's here.
-function Wuber:Match(price)
+-- Gives the channels you're in their own prices, [a channel's word] = price, and all
+-- others your usual one.
+function Wuber:SetOwnPrices(on)
+    for word in pairs(self.live) do addon.Summons:SetPriceOn(word, on[word]) end
     self:Update()
+end
+
+-- Sets your price, up or down: to this one, or to the cheapest other
+-- driver's here. row: whose price that is, so that it counts on their channels too.
+function Wuber:Match(price, row)
+    self:Update()
+    for _, word in ipairs(self.stand and row and row.channels or {}) do addon.Summons:SetPriceOn(word) end
     local settings = Settings()
     price = price or self.lowest and self.lowest.price
     if not settings or not price or price == settings.price then return end
@@ -981,7 +1051,7 @@ function Wuber:AskBlock(row)
     if not mine or not Sells(mine) then return "not advertising" end
     if row.hour then return "in WUBER HOUR" end
     if not Sells(row) then return "paused" end
-    if Silver(row.price) >= Silver(mine.price) then return "not cheaper than you" end
+    if Silver(row.price) >= Silver(Wuber.Against(row)) then return "not cheaper than you" end
     local wait = (addon.db.wuber.asked[row.key] or 0) + ASK_AGAIN - time()
     if wait > 0 then return ("asked, again in %d min"):format(math.ceil(wait / 60)) end
     if InCombatLockdown() or Ask("Restricted") then return "can't whisper right now" end
@@ -992,7 +1062,7 @@ end
 -- that does. The word "price" stays out: their Wuber reads whispers too, and
 -- would list you as a customer who asks for theirs.
 function Wuber:AskText(to)
-    local mine = self.mine.price
+    local mine = Wuber.Against(to)
     local low, high, others = mine, mine, 0
     for _, row in ipairs(self.rows) do
         if row ~= to and not row.mine and Sells(row) then

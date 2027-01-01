@@ -48,9 +48,9 @@ local function PriceIn(text)
     return gold and math.floor(gold * 10000 + silver * 100 + 0.5)
 end
 
--- Whether these words may ask for a summon; second, whether they do for sure. offer:
--- the price in them.
-local function Asks(text, offer)
+-- Whether these words may ask for a summon; second, whether they do for sure. low: the
+-- price in them is less than yours.
+local function Asks(text, low)
     local asks, clear = false, true
     -- Their thanks, or somebody who sells as well.
     if text:find("^ty%f[%A]") or text:find("^thx") or text:find("^thank") or text:find("wts") or text:find("sell") then
@@ -59,7 +59,7 @@ local function Asks(text, offer)
     for word in text:gmatch("[%a%+']+") do
         if WORDS[word] then asks = true elseif ELSE[word] then clear = false end
     end
-    return asks, clear and (not offer or offer >= addon.db.summons.price)
+    return asks, clear and not low
 end
 
 -- The place they name: "wtb summon to everlook for 1g 50s" is what riders' Wuber
@@ -76,7 +76,8 @@ addon:On("CHAT_MSG_WHISPER", function(text, sender)
     if type(text) ~= "string" or not key then return end
     local words = strtrim(text:lower():gsub("[%.!%?]+", ""))
     local offer = PriceIn(text)
-    local asks, sure = Asks(words, offer)
+    local low = offer ~= nil and not Summons:Takes(key, offer)
+    local asks, sure = Asks(words, low)
     if ENOUGH[words] then
         Summons:Cancelled(net, key)
     elseif SURE[words] or asks or sure and Summons:IsAway(key) then
@@ -89,7 +90,7 @@ addon:On("CHAT_MSG_WHISPER", function(text, sender)
             return
         end
         -- Who offers less is yours to decide on, and what somebody has is no offer.
-        if offer and (offer < addon.db.summons.price or words:find("have") or words:find("got")) then offer = nil end
+        if low or words:find("have") or words:find("got") then offer = nil end
         Summons:Request(net, { key = key, name = Person(sender), address = sender, said = text, place = PlaceIn(words), price = offer,
             sure = SURE[words] or sure or Summons:IsAway(key) })
     end
