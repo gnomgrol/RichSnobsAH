@@ -57,6 +57,7 @@ local AGAIN = 300            -- seconds until the other drivers say theirs again
 local GAP = 5                -- seconds between two offers on the same channel
 local LOST = 10              -- seconds in which your own offer comes back; else it goes again, each time after twice as long
 local CHANNEL_GAP = 2        -- seconds between two messages on any channel
+local ECHO = 3               -- seconds after which an offer that hasn't come back is probably lost
 local BURST, PER_SECOND = 8, 1 -- what the game lets one addon send; whispers don't count outside instances, and have
 local WHISPERS = 3           -- a second of their own there, until the game refuses one
 local SHARED = 600           -- seconds after that in which they count as well
@@ -665,6 +666,18 @@ local function Advertise(now)
     end
 end
 
+-- When your last offer went out on a channel and when the next one is due; nil for
+-- one without any.
+local function Next(i)
+    local last, rest, now = said[i], rests[i], GetTime()
+    if not last or not Summons:IsOpen() then return nil end
+    local from, till = last.at, last.at + last.wait
+    if (seen[i] or 0) < from and now - from > ECHO then till = math.min(till, from + last.lost) end
+    if rest and now < rest.till and rest.till > till then from, till = math.max(from, rest.till - rest.long), rest.till end
+    if from == -math.huge then return now, now end
+    return from, till
+end
+
 -- What of your offer gets through: the channels you're in, live = those your
 -- offer came back from lately, sent, looking, seen = when the last one came back,
 -- next = seconds until the next one goes out.
@@ -1256,6 +1269,7 @@ function stand.channels.indexOf(name) return index[name:lower()] end
 function stand.channels.refuses(name) return refused[index[name:lower()]] == true end
 function stand.channels.Speaks(i) return Summons:IsOpen() and said[i] ~= nil end
 function stand.channels.Post(i) return posts[i] end
+function stand.channels.Next(i) return Next(i) end
 function stand.channels.Trying(i) return try ~= nil and try.i == i end
 
 --------------------------------------------------------------------------------

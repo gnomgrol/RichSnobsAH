@@ -559,20 +559,41 @@ local function ChannelMenu(card)
     Flat.Menu(card, items)
 end
 
+-- A thin bar that fills until your next offer on the channel of a card.
+local function OfferBar(card, left, right, bottom)
+    local bar = CreateFrame("Frame", nil, card)
+    bar:SetHeight(2)
+    bar:SetPoint("BOTTOMLEFT", left, bottom)
+    bar:SetPoint("BOTTOMRIGHT", -right, bottom)
+    Flat.Shape(bar, nil, C.over):SetAllPoints()
+    local fill = Flat.Shape(bar, nil, C.soft, 1, "ARTWORK")
+    fill:SetPoint("TOPLEFT")
+    fill:SetPoint("BOTTOMLEFT")
+    bar:SetScript("OnUpdate", function()
+        local from, till = card.data.from, card.data.till
+        if not from then return end
+        local part = till > from and math.min(1, (GetTime() - from) / (till - from)) or 1
+        fill:SetWidth(math.max(0.1, part * bar:GetWidth()))
+    end)
+    return bar
+end
+
 -- Makes the card of a channel show how your price stands there and change it: a frame,
--- and a dot where it is another than elsewhere.
-function Summons.PriceCard(card)
+-- and a dot where it is another than elsewhere. left, right, bottom: the bar's margins.
+function Summons.DressChannel(card, left, right, bottom)
+    card.bar = OfferBar(card, left, right, bottom)
     card.own = Flat.Icon(card, "dot", 6, C.accent)
     card.own:SetPoint("TOPRIGHT", -3, -3)
     card:EnableMouse(true)
     card:SetScript("OnMouseUp", ChannelMenu)
 end
 
--- Colors both. Returns the cheapest other price and its color.
-function Summons.MarkPrice(card, data)
+-- Draws these. Returns the cheapest other price and its color.
+function Summons.MarkChannel(card, data)
     local low, color = PriceOn(data)
     card.ring:SetShown(color ~= nil)
     if color then Flat.Tint(card.ring, color) end
+    card.bar:SetShown(data.from ~= nil)
     card.own:SetShown(JOINED[data.state] and select(2, Summons:PriceOn(data.word)) or false)
     return low, color
 end
@@ -584,6 +605,10 @@ local function ChannelTip(tip, card)
     if last then
         -- It comes back within a second once it is there.
         tip:Row("Last offer", Ago(last), back and back <= last + 1 and C.good or C.warn)
+    end
+    if data.till then
+        local left = data.till - GetTime()
+        tip:Row("Next offer", left < 1 and "Now" or Clock(left), C.soft)
     end
     if data.failed then
         tip:Row("Failed: " .. data.why, Ago(data.failed), C.bad)
@@ -624,7 +649,7 @@ local function ChannelCard(page, i)
         card.price = Flat.Text(card, 11, nil, "RIGHT")
         card.price:SetPoint("BOTTOMRIGHT", -8, 11)
         Flat.Hover(card, ChannelTip)
-        Summons.PriceCard(card)
+        Summons.DressChannel(card, 10, 8, 5)
         page.cards[i] = card
     end
     return card
@@ -682,7 +707,7 @@ function channels:Draw()
             and (data.echoed and "Live " .. Clock(data.echoed) or "Sending") or state[1])
         card.state:SetTextColor(unpack(data.trying and C.warn or data.state == "speaking" and not data.echoed and C.warn or state[2]))
         card.players:SetText(data.players > 0 and ("%d active"):format(data.players) or "")
-        local low, color = Summons.MarkPrice(card, data)
+        local low, color = Summons.MarkChannel(card, data)
         card.price:SetText(low and Money(low) or "")
         card.price:SetTextColor(unpack(color or C.text))
         -- A price with copper leaves no room for the word.
@@ -1025,9 +1050,13 @@ function activity:Draw() self.list:SetData(Summons:Notes(), "Nothing yet") end
 --------------------------------------------------------------------------------
 
 local settings = Page("Settings", true)
-local TEXTS = { { "advert", "Chat post" }, { "greet", "Whisper on cast" }, { "thanks", "Whisper after payment" }, { "tip", "Whisper after tip" } }
-local LONGEST = 200 -- letters of a text of yours
-local POST = 34     -- the row that posts the first of them
+-- What riders read, and when; the third: has a switch.
+local MESSAGES = { { "greet", "Whisper on cast" }, { "group", "Group chat on cast", true },
+    { "thanks", "Whisper after payment" }, { "tip", "Whisper after tip" } }
+local LONGEST = 200            -- letters of a text of yours
+local CONTROL, BETWEEN = 28, 6 -- the height of a field or button, and the gap to the next row
+local INSET = 12               -- from a group's edge to what is in it
+local LABELS = 150             -- the column of names before the fields
 
 local function OnPostChannel(self)
     local items = { { text = "Post in" } }
@@ -1073,79 +1102,153 @@ local function OnIgnored(self, from)
     Flat.Menu(self, items)
 end
 
-function settings:Create(frame)
-    self.inputs = {}
-    for i, entry in ipairs(TEXTS) do
-        local key, top = entry[1], (i - 1) * 58 + (i > 1 and POST or 0)
-        local name = Flat.Text(frame, 12, C.soft)
-        name:SetPoint("TOPLEFT", 0, -top - 4)
-        name:SetText(entry[2])
-        local words = Flat.Text(frame, 11, C.dim, "RIGHT")
-        words:SetPoint("TOPRIGHT", 0, -top - 5)
-        words:SetText("{place} {price}" .. (key ~= "advert" and " {name}" or ""))
-        local input = Flat.Input(frame, WIDTH, 28, function(text) addon.db.summons.texts[key] = text end, false, LONGEST)
-        input:SetPoint("TOPLEFT", 0, -top - 22)
-        input.hint:SetText("Off")
-        function input:Reset() self:SetText(addon.db.summons.texts[key]) end
-        self.inputs[i] = input
+-- How high a group of so many rows is.
+local function Rows(count) return 2 * INSET + count * CONTROL + (count - 1) * BETWEEN end
+
+-- A card under its name; note is the small text at the right end of that line.
+local function Group(frame, name, left, top, width, rows)
+    local head = Flat.Text(frame, 12, C.soft, "LEFT", true)
+    head:SetPoint("TOPLEFT", left, -top)
+    head:SetText(name)
+    local card = Flat.Card(frame)
+    card:SetPoint("TOPLEFT", left, -top - 20)
+    card:SetSize(width, Rows(rows))
+    card.note = Flat.Text(frame, 11, C.dim, "RIGHT")
+    card.note:SetPoint("BOTTOMRIGHT", card, "TOPRIGHT", 0, 6)
+    return card
+end
+
+local function Label(card, text)
+    local label = Flat.Text(card, 12, C.soft)
+    label:SetText(text)
+    return label
+end
+
+-- A field for one of your texts.
+function settings:TextField(card, key, width)
+    local input = Flat.Input(card, width, CONTROL, function(text) addon.db.summons.texts[key] = text end, false, LONGEST)
+    input.hint:SetText("Off")
+    function input:Reset() self:SetText(addon.db.summons.texts[key]) end
+    self.inputs[#self.inputs + 1] = input
+    return input
+end
+
+function settings:CreatePost(card)
+    card.note:SetText("{place} {price}")
+    self.post = Flat.Button(card, "", 64, CONTROL, "soft", function()
+        Summons.Chat:Post()
+        Summons.Draw()
+    end)
+    self.post:SetPoint("TOPRIGHT", -INSET, -INSET)
+    Flat.Hover(self.post, function(tip) tip:Line(Summons:Fill(addon.db.summons.texts.advert), C.text) end)
+    self.channel = Flat.Button(card, "", 140, CONTROL, "soft", OnPostChannel)
+    self.channel:SetPoint("RIGHT", self.post, "LEFT", -BETWEEN, 0)
+    Flat.Icon(self.channel, "down", 12):SetPoint("RIGHT", -8, 0)
+    self:TextField(card, "advert", WIDTH - 2 * INSET - 64 - 140 - 2 * BETWEEN):SetPoint("TOPLEFT", INSET, -INSET)
+end
+
+function settings:CreateMessages(card)
+    card.note:SetText("{place} {price} {name}")
+    local wide = WIDTH - 2 * INSET - LABELS
+    for i, entry in ipairs(MESSAGES) do
+        local key, switched = entry[1], entry[3]
+        local input = self:TextField(card, key, switched and wide - 44 or wide)
+        input:SetPoint("TOPLEFT", INSET + LABELS, -INSET - (i - 1) * (CONTROL + BETWEEN))
+        Label(card, entry[2]):SetPoint("LEFT", input, "LEFT", -LABELS, 0)
+        if switched then
+            self.group = input
+            self.announce = Flat.Switch(card, "", function(on)
+                addon.db.summons.announce = on
+                Summons.Draw()
+            end)
+            self.announce:SetPoint("LEFT", input, "RIGHT", 10, 0)
+        end
     end
-    local top = #TEXTS * 58 + POST + 14
-    self.undercut = Flat.Switch(frame, "Undercut alert", function(on) addon.db.wuber.alert = on end)
-    self.undercut:SetPoint("TOPLEFT", 0, -top)
-    self.afk = Flat.Switch(frame, "AFK alert", function(on) addon.db.wuber.afkAlert = on end)
-    self.afk:SetPoint("TOPLEFT", 0, -top - 30)
-    self.ignored = Flat.Button(frame, "", 110, 28, "soft", function(button) OnIgnored(button) end)
-    self.ignored:SetPoint("TOPRIGHT", 0, -top)
-    self.pace = Flat.Button(frame, "", 84, 28, "soft", OnPace)
-    self.pace:SetPoint("RIGHT", self.ignored, "LEFT", -24, 0)
+end
+
+-- What riders and other drivers get to see of you.
+function settings:CreateOffer(card)
+    self.blocked = card.note
+    self.blocked:SetTextColor(unpack(C.warn))
+    self.pace = Flat.Button(card, "", 84, CONTROL, "soft", OnPace)
+    self.pace:SetPoint("TOPRIGHT", -INSET, -INSET)
     Flat.Icon(self.pace, "down", 12):SetPoint("RIGHT", -8, 0)
-    local every = Flat.Text(frame, 12, C.soft)
-    every:SetPoint("RIGHT", self.pace, "LEFT", -12, 0)
-    every:SetText("Send offer every")
-    local name = Flat.Text(frame, 12, C.soft)
-    name:SetPoint("TOPLEFT", 0, -top - 68)
-    name:SetText("Your name")
-    self.title = Flat.Input(frame, 230, 28, function(text)
+    local every = Label(card, "Send every")
+    every:SetPoint("RIGHT", self.pace, "LEFT", -10, 0)
+    self.served = Flat.Input(card, 60, CONTROL, function(text)
+        if tonumber(text) then Summons.Wuber:SetServed(tonumber(text)) end
+    end, false, 5)
+    self.served:SetNumeric(true)
+    self.served:SetPoint("RIGHT", every, "LEFT", -20, 0)
+    function self.served:Reset() self:SetText(tostring(Summons.Wuber:Served())) end
+    local served = Label(card, "Total rides")
+    served:SetPoint("RIGHT", self.served, "LEFT", -10, 0)
+    local name = Label(card, "Your name")
+    name:SetPoint("LEFT", card, "TOPLEFT", INSET, -INSET - CONTROL / 2)
+    self.title = Flat.Input(card, 150, CONTROL, function(text)
         local blocked = Summons.Wuber:SetName(text)
         self.blocked:SetText(blocked and "Blocked: " .. blocked or "")
     end, false, 24)
-    self.title:SetPoint("LEFT", name, "RIGHT", 12, 0)
+    self.title:SetPoint("LEFT", name, "RIGHT", 10, 0)
+    self.title:SetPoint("RIGHT", served, "LEFT", -20, 0)
     self.title.hint:SetText(Summons.NameOf("player") or "")
     self.title:HookScript("OnEditFocusGained", function() self.blocked:SetText("") end)
     function self.title:Reset() self:SetText(Summons.Wuber:Name()) end
     self.inputs[#self.inputs + 1] = self.title
-    self.blocked = Flat.Text(frame, 11, C.warn)
-    self.blocked:SetPoint("TOPLEFT", self.title, "BOTTOMLEFT", 10, -5)
-    local served = Flat.Text(frame, 12, C.soft)
-    served:SetPoint("LEFT", self.title, "RIGHT", 28, 0)
-    served:SetText("Total rides")
-    self.served = Flat.Input(frame, 76, 28, function(text)
-        if tonumber(text) then Summons.Wuber:SetServed(tonumber(text)) end
-    end, false, 5)
-    self.served:SetNumeric(true)
-    self.served:SetPoint("LEFT", served, "RIGHT", 12, 0)
-    function self.served:Reset() self:SetText(tostring(Summons.Wuber:Served())) end
     self.inputs[#self.inputs + 1] = self.served
+end
 
-    self.channel = Flat.Button(frame, "", 200, 28, "soft", OnPostChannel)
-    self.channel:SetPoint("TOPLEFT", self.inputs[1], "BOTTOMLEFT", 0, -6)
-    Flat.Icon(self.channel, "down", 12):SetPoint("RIGHT", -8, 0)
-    self.post = Flat.Button(frame, "", 76, 28, "soft", function()
-        Summons.Chat:Post()
-        Summons.Draw()
+function settings:CreateAlerts(card)
+    self.undercut = Flat.Switch(card, "Undercut", function(on) addon.db.wuber.alert = on end)
+    self.undercut:SetPoint("LEFT", INSET, 0)
+    self.afk = Flat.Switch(card, "AFK", function(on) addon.db.wuber.afkAlert = on end)
+    self.afk:SetPoint("LEFT", self.undercut.label, "RIGHT", 24, 0)
+end
+
+function settings:CreateHotkey(card)
+    self.key = Flat.Button(card, "", 176, CONTROL, "soft")
+    self.key:SetPoint("LEFT", INSET, 0)
+    self.key:RegisterForClicks("LeftButtonUp", "RightButtonUp", "MiddleButtonUp", "Button4Up", "Button5Up")
+    local function SetKey(key)
+        addon.db.summons.key = key
+        Summons.BindKey()
+    end
+    local function ShowKey(waiting)
+        local key = addon.db.summons.key
+        self.key:SetText(waiting and "Press a key" or key and GetBindingText(key) or "Not bound")
+        self.unbind:SetShown(key ~= nil and not waiting)
+    end
+    self.unbind = Flat.IconButton(card, "close", 24, function()
+        SetKey(nil)
+        ShowKey(false)
     end)
-    self.post:SetPoint("LEFT", self.channel, "RIGHT", 6, 0)
-    Flat.Hover(self.post, function(tip) tip:Line(Summons:Fill(addon.db.summons.texts.advert), C.text) end)
+    self.unbind:SetPoint("LEFT", self.key, "RIGHT", 4, 0)
+    addon.UI.SetsHotkey(self.key, SetKey, ShowKey)
+end
+
+function settings:Create(frame)
+    self.inputs = {}
+    self:CreatePost(Group(frame, "Chat post", 0, 0, WIDTH, 1))
+    self:CreateMessages(Group(frame, "Messages", 0, 90, WIDTH, #MESSAGES))
+    self:CreateOffer(Group(frame, "Offer", 0, 282, WIDTH, 1))
+    self:CreateAlerts(Group(frame, "Alerts", 0, 372, 212, 1))
+    self:CreateHotkey(Group(frame, "Hotkey", 224, 372, 228, 1))
+    local ignored = Group(frame, "Ignored", 464, 372, WIDTH - 464, 1)
+    self.ignored = Flat.Button(ignored, "", WIDTH - 464 - 2 * INSET, CONTROL, "soft", function(button) OnIgnored(button) end)
+    self.ignored:SetPoint("LEFT", INSET, 0)
+    Flat.Icon(self.ignored, "down", 12):SetPoint("RIGHT", -8, 0)
 end
 
 function settings:Draw()
     for _, input in ipairs(self.inputs) do
         if not input:HasFocus() then input:Reset() end
     end
+    self.announce:SetOn(addon.db.summons.announce)
+    self.group:SetAlpha(addon.db.summons.announce and 1 or 0.4)
     self.undercut:SetOn(addon.db.wuber.alert)
     self.afk:SetOn(addon.db.wuber.afkAlert)
     self.pace:SetText(PaceText(Summons.Wuber:Pace()))
-    self.ignored:SetText(("Ignored %d"):format(#Summons:Ignored()))
+    self.ignored:SetText(tostring(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
     self.post:SetText(wait > 0 and wait .. " s" or "Post")
     self.post:SetEnabled(channel ~= nil and wait == 0 and addon.db.summons.texts.advert ~= "")

@@ -1076,7 +1076,9 @@ function Wuber:Channels()
         elseif list[key] == false or data.full or walk.refuses(name) then
             state = "full"
         end
-        local from, refusedAt, post = addon.db.wuber.from[key], RefusedAt(key), stand and list[key] and walk.Post(i) or nil
+        local counts, refusedAt, post = addon.db.wuber.from[key], RefusedAt(key), stand and list[key] and walk.Post(i) or nil
+        local from, till
+        if stand and list[key] then from, till = walk.Next(i) end
         out[#out + 1] = {
             name = name,
             word = Wuber.ChannelWord(name) or name,
@@ -1090,10 +1092,11 @@ function Wuber:Channels()
             posted = post and post.at and now - post.at or nil, -- seconds since an offer of yours went out there ...
             failed = post and post.failed and now - post.failed or nil, -- ... and since one failed
             why = post and post.why or nil,
+            from = from, till = till, -- when your last offer went out there, and when the next one does
             players = players,
             asks = asks,
-            requests = from and from.requests or 0,
-            rides = from and from.rides or 0,
+            requests = counts and counts.requests or 0,
+            rides = counts and counts.rides or 0,
         }
     end
     return out, active

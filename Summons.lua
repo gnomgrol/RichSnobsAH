@@ -54,6 +54,7 @@ local INVITE_LASTS = 60      -- seconds an invite may stay without an answer
 local OFFER_LASTS = 125      -- the same for a summon; the game's own box lasts 2 minutes
 local RAN_OUT = 115          -- seconds after which a no is that box closing by itself
 local NOT_CAST = 1.5         -- seconds after your click in which the cast has to start
+local ANNOUNCED = 60         -- seconds in which your group hears of the same summon only once
 local NO_CAST = "Not cast"   -- what stands at a rider then
 local PROOF = 1.5            -- seconds after the ritual in which the shard goes or the summon shows
 local TRADE_AFTER = 1        -- seconds after they land until the trade opens
@@ -1038,6 +1039,17 @@ function Summons:Clicked(ride)
     end)
 end
 
+-- Tells your group whom you summon, so that those who wait see that it goes on.
+local function Announce(ride)
+    local settings, now = Settings(), GetTime()
+    if not settings.announce or settings.texts.group == "" or not IsInGroup() or InCombatLockdown()
+        or ride.announced and now - ride.announced < ANNOUNCED then
+        return
+    end
+    ride.announced = now
+    pcall(C_ChatInfo.SendChatMessage, Summons:Fill(settings.texts.group, ride), IsInRaid() and "RAID" or "PARTY")
+end
+
 local function Started()
     local ride = cast.ride
     if cast.started then return end
@@ -1047,6 +1059,7 @@ local function Started()
         ride.tried, ride.inGroup = true, true
         Set(ride, "casting")
         TellRide(ride, "Stage", "summoning")
+        Announce(ride)
         -- Once a ride: a second try after a failed one is no news to them.
         if not ride.greeted then
             ride.greeted = true

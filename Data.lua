@@ -105,8 +105,8 @@ local function Defaults()
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
-        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60, own = {},
-            texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", thanks = "ty!", tip = "" } },
+        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60, own = {}, announce = true,
+            texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", group = "Summoning {name}", thanks = "ty!", tip = "" } },
                            -- selling summons without Wuber (Summons.lua): price, copper;
                            -- clickers[place in lower case] = their names; rides and gold: how
                            -- many paid and how much, copper; log = the paid rides, and
@@ -122,9 +122,12 @@ local function Defaults()
                            -- minutes you advertised, pace = the seconds until your offer
                            -- goes out again, for both see SummonsWuber.lua; texts: what
                            -- you post and whisper, "" for nothing, tip when they paid
-                           -- more than you asked;
+                           -- more than you asked, group = what your group reads when you
+                           -- summon somebody, while announce is on; own = your prices on
+                           -- single channels, see Summons.lua;
                            -- also: place = where you summon to, nil for where you stand; post =
-                           -- the chat channel you post in; spot = where you moved the window,
+                           -- the chat channel you post in; key = the hotkey that clicks the
+                           -- big button, like "SHIFT-F"; spot = where you moved the window,
                            -- tab = the page it shows, small = whether only its left half does;
                            -- paid = when the last rider paid, closed = when you last stopped;
                            -- shown = whether it was open; kept = the riders, over a /reload only
@@ -151,6 +154,11 @@ function addon:InitDB()
                 if db[key][inner] == nil then db[key][inner] = default end
             end
         end
+    end
+
+    -- The same for your texts on summons.
+    for name, text in pairs(Defaults().summons.texts) do
+        if db.summons.texts[name] == nil then db.summons.texts[name] = text end
     end
 
     -- The hotkey as saved before it moved to Options: its button took the

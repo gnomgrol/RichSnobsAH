@@ -87,56 +87,22 @@ local function ShowLeftTab(index)
     UpdateHotkey()
 end
 
--- Held alone, these wait for the key they go with.
-local MODIFIER_KEYS = { LSHIFT = true, RSHIFT = true, LCTRL = true, RCTRL = true, LALT = true, RALT = true,
-    LMETA = true, RMETA = true }
-
--- The hotkey's own button: a click, then a key, with Alt, Ctrl or Shift as
--- you like, sets it; Escape or another click keeps the one before, and a
--- right-click clears it. The key's release ends the wait, so the press
--- can't also click the button it was just bound to. Giving a frame a key
--- script turns its keyboard on, and then it takes every key, so it's off but
--- for the wait, which combat ends too.
+-- The hotkey's own button.
 local function HotkeySetter(parent)
     local button = UI.Button(parent, "", 200, 22)
     button:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-    local function Wait(waiting)
-        button.waiting, button.pressed, button.chord = waiting, nil, nil
-        button:EnableKeyboard(waiting)
+    UI.SetsHotkey(button, function(key)
+        addon.db.mainKey = key
+        UpdateHotkey()
+    end, function(waiting)
         local key = addon.db.mainKey
         button:SetText(waiting and "Press a key..." or key and GetBindingText(key) or "Not bound")
-    end
-    button:SetScript("OnClick", function(self, mouseButton)
-        if mouseButton == "RightButton" then
-            addon.db.mainKey = nil
-            UpdateHotkey()
-            Wait(false)
-        else
-            Wait(not self.waiting)
-        end
     end)
-    button:SetScript("OnKeyDown", function(self, key)
-        if MODIFIER_KEYS[key] then return end
-        self.pressed = key
-        self.chord = key ~= "ESCAPE" and (IsAltKeyDown() and "ALT-" or "") .. (IsControlKeyDown() and "CTRL-" or "")
-            .. (IsShiftKeyDown() and "SHIFT-" or "") .. key or nil
-    end)
-    button:SetScript("OnKeyUp", function(self, key)
-        if key ~= self.pressed then return end
-        if self.chord then
-            addon.db.mainKey = self.chord
-            UpdateHotkey()
-        end
-        Wait(false)
-    end)
-    button:SetScript("OnHide", function() Wait(false) end)
-    addon:On("PLAYER_REGEN_DISABLED", function() Wait(false) end)
     button:SetScript("OnEnter", function(self)
         UI.Tooltip(self, "Hotkey", "Clicks the main button of the RichSnobsAH tab you're on",
             "Click, then press a key; right-click clears it")
     end)
     button:SetScript("OnLeave", GameTooltip_Hide)
-    Wait(false)
     return button
 end
 
@@ -154,7 +120,7 @@ addon:Listen("DB_READY", function()
     line:SetPoint("TOP", 0, -50)
     local label = UI.Text(page, "GameFontNormal")
     label:SetPoint("LEFT", page, "TOPLEFT", 37, -78)
-    label:SetText("Hotkey")
+    label:SetText("Auction hotkey")
     page.hotkey = HotkeySetter(page)
     page.hotkey:SetPoint("LEFT", page, "TOP", -80, -78)
     local category = Settings.RegisterCanvasLayoutCategory(page, "RichSnobsAH")

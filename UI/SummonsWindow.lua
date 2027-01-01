@@ -24,13 +24,12 @@ local OFFER_TOP, OFFER_HEIGHT = BIG_TOP + BIG_HEIGHT + 10, 78
 local RIDERS_TOP = OFFER_TOP + OFFER_HEIGHT + 14
 local RIDER_HEIGHT, RIDER_ROWS = 32, 4
 local CHANNELS_TOP = RIDERS_TOP + 24 + RIDER_HEIGHT * RIDER_ROWS + 12
-local CHIP_WIDTH, CHIP_HEIGHT, CHIP_GAP, CHIP_COLUMNS = 46, 32, 4.8, 6 -- the channels
+local CHIP_WIDTH, CHIP_HEIGHT, CHIP_GAP, CHIP_COLUMNS = 46, 35, 4.8, 6 -- the channels
 local DRIVERS_TOP = CHANNELS_TOP + 20 + 2 * CHIP_HEIGHT + CHIP_GAP + 14
 local DRIVER_HEIGHT, DRIVER_ROWS = 22, 7
 local PRICE_WIDTH = 60 -- of a driver's price, so that the rides beside it line up
 local ACCEPT_X = -68 -- the middle of the game's Accept, from the middle of the screen
 local DEBT_HEIGHT = 56 -- who didn't pay: over the first row of the channels
-local AFK_SOON = 60                 -- seconds before it in which the time until AFK is red
 local FEW_SHARDS = 5
 -- Seconds a rider has waited for a summon in your group: Wuber took its own driver for
 -- gone after the second.
@@ -112,6 +111,19 @@ local function BigTip(tip)
     if #leaving > (shown.kind == "remove" and 1 or 0) then tip:Row("Removes", table.concat(leaving, ", ")) end
 end
 
+-- Your hotkey clicks it while it shows; the rest of the time the key does what it
+-- always does. Bindings can't change in a fight, when the window is closed anyway.
+local function FreeKey()
+    if not InCombatLockdown() then ClearOverrideBindings(big) end
+end
+
+function Summons.BindKey()
+    if not big or InCombatLockdown() then return end
+    FreeKey()
+    local key = addon.db.summons.key
+    if key and big:IsVisible() then SetOverrideBindingClick(big, true, key, big:GetName()) end
+end
+
 local function CreateBig()
     big = CreateFrame("Button", "RichSnobsAHSummonButton", frame, "SecureActionButtonTemplate")
     big:SetSize(INNER, BIG_HEIGHT)
@@ -138,6 +150,8 @@ local function CreateBig()
         Draw()
     end)
     Flat.Hover(big, BigTip)
+    big:HookScript("OnShow", Summons.BindKey)
+    big:HookScript("OnHide", FreeKey)
 end
 
 -- The last moment to change it: in a fight a click must do nothing, and the window
@@ -363,7 +377,7 @@ local function DrawWait(row)
     if ride then waits, inside = Summons:Waits(ride) end
     row.wait:SetText(waits and Clock(waits) or "")
     row.wait:SetTextColor(unpack(inside and (waits >= TOO_LONG and C.bad or waits >= LONG_WAIT and C.warn) or C.dim))
-    local up, left = waits and 6 or 0, ride and row.channel:GetText() ~= "" and 6 or 0
+    local up, left = waits and 6 or 0, ride and (row.channel:GetText() or "") ~= "" and 6 or 0
     row.price:SetPoint("RIGHT", -8, up)
     row.state:SetPoint("LEFT", 152, left)
     row.state:SetPoint("RIGHT", row.price, "LEFT", -6, left - up)
@@ -494,9 +508,9 @@ local function Chip(i)
         chip.word = Flat.Text(chip, 11, nil, "CENTER", true)
         chip.word:SetPoint("TOP", 0, -4)
         chip.players = Flat.Text(chip, 10, C.soft, "CENTER")
-        chip.players:SetPoint("BOTTOM", 0, 4)
+        chip.players:SetPoint("BOTTOM", 0, 7)
         Flat.Hover(chip, Summons.ChannelTip)
-        Summons.PriceCard(chip)
+        Summons.DressChannel(chip, 6, 6, 3)
         frame.chips[i] = chip
     end
     return chip
@@ -516,7 +530,7 @@ local function DrawChannels()
         chip.word:SetTextColor(unpack(CHIP_COLORS[channel.state] or C.dim))
         chip.players:SetText(joined and tostring(channel.players) or channel.state == "full" and "Full" or "-")
         chip.players:SetTextColor(unpack(joined and C.text or C.dim))
-        Summons.MarkPrice(chip, channel)
+        Summons.MarkChannel(chip, channel)
         chip:Show()
     end
     for i = #channels + 1, #frame.chips do frame.chips[i]:Hide() end
@@ -573,12 +587,22 @@ local function SwitchWuber(on)
 end
 Summons.SwitchWuber = SwitchWuber
 
-local function DrawAFK()
-    local Wuber = addon.Wuber
-    local left = Wuber:UntilAFK()
-    local soon = Wuber:IsAFK() or left <= AFK_SOON
-    frame.afk:SetText(Wuber:IsAFK() and "AFK" or "AFK in " .. Clock(left))
-    frame.afk:SetTextColor(unpack(soon and C.bad or C.dim))
+-- What the last 60 minutes brought.
+local function DrawHour()
+    local hour = frame.hour
+    local rides, gold = Summons.Income:LastHour()
+    hour.gold:SetText(math.floor(gold / 10000 + 0.5) .. "g/h")
+    hour.gold:SetTextColor(unpack(gold > 0 and C.gold or C.dim))
+    hour.rides:SetText(rides .. " rides/h")
+    hour:SetWidth(math.ceil(hour.gold:GetStringWidth() + 10 + hour.rides:GetStringWidth()))
+end
+
+local function HourTip(tip)
+    local rides, gold, tips = Summons.Income:LastHour()
+    tip:Title("Last hour")
+    tip:Row("Gold", Money(gold), C.gold)
+    if tips > 0 then tip:Row("Tips", Money(tips), C.gold) end
+    tip:Row("Rides", tostring(rides))
 end
 
 local function DrawShards()
@@ -606,7 +630,7 @@ local function DrawNow()
     DrawBig()
     DrawDebt()
     DrawLive()
-    DrawAFK()
+    DrawHour()
     DrawShards()
     DrawChannels()
     DrawDrivers()
@@ -732,8 +756,15 @@ local function Create()
     frame.close:SetPoint("TOPRIGHT", -10, -10)
     frame.fold = Flat.IconButton(frame, "left", 24, function() Fold(not addon.db.summons.small) end)
     frame.fold:SetPoint("TOPLEFT", LEFT - PAD - 24, -10)
-    frame.afk = Flat.Text(frame, 11, C.dim, "RIGHT")
-    frame.afk:SetPoint("RIGHT", frame.fold, "LEFT", -8, 0)
+    frame.hour = CreateFrame("Frame", nil, frame)
+    frame.hour:SetSize(10, 24)
+    frame.hour:SetPoint("RIGHT", frame.fold, "LEFT", -8, 0)
+    frame.hour.rides = Flat.Text(frame.hour, 11, C.soft, "RIGHT")
+    frame.hour.rides:SetPoint("RIGHT")
+    frame.hour.gold = Flat.Text(frame.hour, 11, C.gold, "RIGHT")
+    frame.hour.gold:SetPoint("RIGHT", frame.hour.rides, "LEFT", -10, 0)
+    Flat.Hover(frame.hour, HourTip)
+    frame.hour:SetMouseClickEnabled(false) -- so that the window can still be dragged by it
 
     CreateOffer()
     CreateBig()
@@ -819,7 +850,7 @@ addon:Listen("WUBER", function() Draw() end)
 addon:Listen("SUMMONS_TICK", function()
     if not frame or not frame:IsShown() then return end
     DrawLive()
-    DrawAFK()
+    DrawHour()
     DrawShards()
     DrawChannels()
     for _, row in ipairs(frame.riders.rows) do

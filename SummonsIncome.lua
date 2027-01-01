@@ -62,6 +62,18 @@ addon:Listen("SUMMONS_TICK", function()
     hours[hour] = (hours[hour] or 0) + 1
 end)
 
+-- The rides paid in the last 60 minutes: how many, their gold and the tips in it, copper.
+function Income:LastHour()
+    Load()
+    local from, count, gold, tips = time() - HOUR, 0, 0, 0
+    for i = #rides, 1, -1 do
+        local ride = rides[i]
+        if ride.at <= from then break end
+        count, gold, tips = count + 1, gold + ride.paid, tips + math.max(0, ride.paid - ride.price)
+    end
+    return count, gold, tips
+end
+
 local function DayStart(at)
     local day = date("*t", at)
     return time({ year = day.year, month = day.month, day = day.day, hour = 0 })

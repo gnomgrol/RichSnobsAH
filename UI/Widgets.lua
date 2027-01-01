@@ -81,6 +81,55 @@ function UI.CraftButton(parent, width, onCraft)
     return button
 end
 
+-- Held alone, these wait for the key they go with.
+local MODIFIER_KEYS = { LSHIFT = true, RSHIFT = true, LCTRL = true, RCTRL = true, LALT = true, RALT = true,
+    LMETA = true, RMETA = true }
+local MOUSE_KEYS = { MiddleButton = "BUTTON3", Button4 = "BUTTON4", Button5 = "BUTTON5" }
+
+local function Chord(key)
+    return (IsAltKeyDown() and "ALT-" or "") .. (IsControlKeyDown() and "CTRL-" or "")
+        .. (IsShiftKeyDown() and "SHIFT-" or "") .. key
+end
+
+-- Makes a button one that sets a hotkey: a click, then a key, with Alt, Ctrl or
+-- Shift as you like, or one more mouse button the button is registered for;
+-- Escape or another click keeps the one before, and a right-click clears it.
+-- set(key) is handed what was pressed, nil to clear; show(waiting) writes on the
+-- button. The key's release ends the wait, so the press can't also click the
+-- button it was just bound to. Giving a frame a key script turns its keyboard on,
+-- and then it takes every key, so it's off but for the wait, which combat ends too.
+function UI.SetsHotkey(button, set, show)
+    local function Wait(waiting)
+        button.waiting, button.pressed, button.chord = waiting, nil, nil
+        button:EnableKeyboard(waiting)
+        show(waiting)
+    end
+    button:SetScript("OnClick", function(self, mouse)
+        if mouse == "RightButton" then
+            set(nil)
+            Wait(false)
+        elseif mouse == "LeftButton" then
+            Wait(not self.waiting)
+        elseif self.waiting and MOUSE_KEYS[mouse] then
+            set(Chord(MOUSE_KEYS[mouse]))
+            Wait(false)
+        end
+    end)
+    button:SetScript("OnKeyDown", function(self, key)
+        if MODIFIER_KEYS[key] then return end
+        self.pressed = key
+        self.chord = key ~= "ESCAPE" and Chord(key) or nil
+    end)
+    button:SetScript("OnKeyUp", function(self, key)
+        if key ~= self.pressed then return end
+        if self.chord then set(self.chord) end
+        Wait(false)
+    end)
+    button:HookScript("OnHide", function() Wait(false) end)
+    addon:On("PLAYER_REGEN_DISABLED", function() Wait(false) end)
+    Wait(false)
+end
+
 -- Shift-click links the item in chat, Ctrl-click previews it, as anywhere.
 function UI.ModifiedClick(itemID)
     local link = UI.ItemLink(itemID)
