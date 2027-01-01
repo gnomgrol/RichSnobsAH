@@ -65,6 +65,7 @@ local THROTTLED = 10         -- seconds without a message once the game refused 
 local REST = 60
 local TRIES = 3              -- how often a message that isn't an offer is tried while the game throttles it
 local STALE = 15             -- seconds after which a rider has given up on your answer
+local EMPTY = 4              -- free seats, as riders are told: always those of an empty group, and nobody in line
 local SUMMON_TIME = 20       -- seconds a summon of yours takes, as riders are told; Wuber drops less
 local MOST_SERVED = 99999    -- a higher count is no count to Wuber
 local ASKED_AGAIN = 10       -- seconds in which a rider gets the same offer only once
@@ -618,15 +619,12 @@ end
 local function Offer()
     local place, price = Summons:Place(), addon.db.summons.price
     local map, x, y = Summons:Position()
-    -- A full group is no reason to look closed: riders are in line until a seat is free.
-    local seats = Summons:Seats()
-    if seats == 0 then seats = nil end
     local kind, state = Kind(), Summons:IsBusy() and "busy" or "open"
     local text = Message("D", place, map, x and math.floor(x * 1000 + 0.5), y and math.floor(y * 1000 + 0.5), price,
-        net:Name(), state, 3, seats, side, SPEAKS, "", 0, "1", (Plain(GetRealmName()) or ""):gsub("[^%w ]", ""), "1",
+        net:Name(), state, 3, EMPTY, side, SPEAKS, "", 0, "1", (Plain(GetRealmName()) or ""):gsub("[^%w ]", ""), "1",
         "", "", "", "", SUMMON_TIME, net:Served() > 0 and net:Served() or "", "", "", "", "", Home(),
         "", kind, "", "", kind and kind .. server)
-    return text, table.concat({ place, price, seats or "", state, net:Name() }, "~")
+    return text, table.concat({ place, price, state, net:Name() }, "~")
 end
 
 function net:Pace() return addon.db.summons.pace end
@@ -1179,9 +1177,8 @@ end
 -- Your offer as riders hear it.
 function stand.Drive.NetBeacon()
     if not Summons:IsOpen() or net:Channels() == 0 then return nil end
-    local seats = Summons:Seats()
     return { dest = Summons:Place(), price = addon.db.summons.price, state = Summons:IsBusy() and "busy" or "open",
-        queue = 0, ahead = 0, seats = seats > 0 and seats or nil }
+        queue = 0, ahead = 0 }
 end
 
 function stand.Drive.RankCount() return net:Served() end

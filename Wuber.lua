@@ -788,15 +788,15 @@ end
 -- its price is a special one.
 local function Standing(rows, mine)
     if not mine or mine.hour then return nil end
-    local price, order
+    local price
     for _, row in ipairs(rows) do
         if not row.mine and STATE_ORDER[row.state] then
             if row.hour then return "undercut" end
-            price, order = math.min(price or row.price, row.price), math.min(order or row.order, row.order)
+            price = math.min(price or row.price, row.price)
         end
     end
     if not price then return "alone" end
-    if mine.order > ShareLimit(order) then return "undercut" end
+    if mine.price > ShareLimit(price) then return "undercut" end
     return mine.price > price and "shared" or "cheapest"
 end
 
@@ -806,7 +806,6 @@ local function Before(a, b)
     local stateA, stateB = STATE_ORDER[a.state] or 3, STATE_ORDER[b.state] or 3
     if stateA ~= stateB then return stateA < stateB end
     if a.hour ~= b.hour then return a.hour end
-    if a.order ~= b.order then return a.order < b.order end
     if a.price ~= b.price then return a.price < b.price end
     return a.name < b.name
 end
@@ -825,8 +824,6 @@ local function CheckUndercut()
         local effect = "goes ahead of you"
         if mine.price <= ShareLimit(price) then
             effect = "you still share riders"
-        elseif low.order > low.price then
-            effect = "goes ahead of you in 10 min"
         end
         Alert(("%s undercut you: %s (%s)"):format(low.name, addon.Money(price, true), effect), UNDERCUT_SOUND)
     end
@@ -887,18 +884,20 @@ function Wuber:Update()
     if mine then rows[#rows + 1] = mine end
     table.sort(rows, Before)
 
-    -- Prices are only compared among drivers in WUBER HOUR, or among the others.
+    -- Prices are only compared among drivers in WUBER HOUR, or among the others. They
+    -- count at once, except for riders who had their Wuber open at the older, higher
+    -- one: those go by row.order until it settles.
     local hour, low, theirs = mine ~= nil and mine.hour, nil, nil
     for _, row in ipairs(rows) do
         if row.state == "open" and row.hour == hour then
-            low = math.min(low or row.order, row.order)
-            if not row.mine then theirs = math.min(theirs or row.order, row.order) end
+            low = math.min(low or row.price, row.price)
+            if not row.mine then theirs = math.min(theirs or row.price, row.price) end
         end
     end
     local limit, sharing, ahead = low and ShareLimit(low), 0, nil
     for _, row in ipairs(rows) do
         if row.state == "open" then
-            row.shares = row.hour == hour and row.riders == 0 and row.seats ~= 0 and row.order <= limit
+            row.shares = row.hour == hour and row.riders == 0 and row.seats ~= 0 and row.price <= limit
             if row.shares then sharing = sharing + 1 end
             if row.hour and not hour then ahead = ahead or row end
         end

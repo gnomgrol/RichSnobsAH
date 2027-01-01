@@ -89,7 +89,7 @@ local function DriverTip(tip, row)
     local data = row.data
     tip:Title(data.name)
     if data.order > data.price then
-        tip:Row("Ranks as", Money(data.order) .. (data.settles and " for " .. Clock(data.settles - GetTime()) or ""))
+        tip:Row("Some riders rank at", Money(data.order) .. (data.settles and " for " .. Clock(data.settles - GetTime()) or ""))
     end
     if data.was then tip:Row("Old price", ("%s, %s ago"):format(Money(data.was), addon.Age(GetTime() - data.changed))) end
     if data.hour then tip:Row("WUBER HOUR", "Listed first") end
@@ -219,9 +219,7 @@ function here:Draw()
     local text, color = Wuber.StateText()
     self.state:SetText(text)
     self.state:SetTextColor(unpack(TONES[color] or C.text))
-    local mine = Wuber.mine
-    local settles = mine and mine.state ~= "closed" and mine.settles
-    self.notice:SetText(settles and "New price live in " .. Clock(settles - GetTime()) or "")
+    self.notice:SetText(Wuber.OldPriceText() or "")
 
     self.DrawPrices()
 

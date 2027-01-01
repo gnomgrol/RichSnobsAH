@@ -3,7 +3,7 @@
 -- some of the words and colors from here. The panel shows the
 -- drivers at your place in the order riders get them, with the riders each has,
 -- the channel they were heard on, the rides they do an hour and what they ask;
--- whether you share riders with the cheapest, when a price you lowered counts,
+-- whether you share riders with the cheapest, until when an older price counts,
 -- which places not to go back to, how long your last ride is ago (red when
 -- chance hardly explains so long a wait, the tooltip has more on that), and the
 -- time until you're AFK. The big button sets your price to the cheapest other
@@ -85,7 +85,7 @@ local function OnRowEnter(row)
     Line("Price", addon.Money(data.price, true))
     if data.order > data.price then
         local wait = data.settles and (" for " .. Clock(data.settles - GetTime())) or ""
-        Line("Sorted at", addon.Money(data.order, true) .. wait)
+        Line("Some riders rank at", addon.Money(data.order, true) .. wait)
     end
     if data.was then
         Line("Before", ("%s, until %s ago"):format(addon.Money(data.was, true), addon.Age(GetTime() - data.changed)))
@@ -219,10 +219,18 @@ local function StateText()
     end
     if mine.seats == 0 then return "Group full: other drivers go first", WHITE end
     if mine.riders > 0 then return "Free drivers go first while you have riders", WHITE end
-    if Wuber.limit and mine.order > Wuber.limit then
-        return "Cheaper drivers get riders first", RED
+    if Wuber.limit and mine.price > Wuber.limit then
+        return ("Lower to %s to share riders"):format(addon.PlainMoney(Wuber.share)), RED
     end
     return "Open", WHITE
+end
+
+-- While the price you had before keeps you from sharing some of the riders; nil if not.
+local function OldPriceText()
+    local mine, limit = Wuber.mine, Wuber.limit
+    if not mine or mine.state ~= "open" or not mine.settles or not limit then return nil end
+    if mine.price > limit or mine.order <= limit then return nil end
+    return ("Some riders rank you at %s for %s"):format(addon.PlainMoney(mine.order), Clock(mine.settles - GetTime()))
 end
 
 local function UpdateState()
@@ -239,9 +247,7 @@ local function UpdateNotice()
             lines[1] = ("|cffff4d4dDon't go back to %s for %s, or Wuber pauses you|r"):format(
                 table.concat(Wuber.returns, " or "), Clock(Wuber.returnsUntil - GetTime()))
         end
-        if mine.settles then
-            lines[#lines + 1] = "Your new price counts in " .. Clock(mine.settles - GetTime())
-        end
+        lines[#lines + 1] = OldPriceText()
     end
     panel.notice:SetText(table.concat(lines, "\n"))
     local height = #lines > 0 and math.ceil(panel.notice:GetStringHeight()) + 6 or 0
@@ -1248,5 +1254,6 @@ end
 
 -- For the summons window.
 Wuber.StateText, Wuber.Rate, Wuber.Clock, Wuber.STANDINGS = StateText, Rate, Clock, STANDINGS
+Wuber.OldPriceText = OldPriceText
 Wuber.TONES = { good = GREEN, bad = RED, dim = GRAY, text = WHITE } -- the colors StateText gives
 Wuber.PLACE_VIEW = { SHADES = SHADES, FORMATS = FORMATS, Most = Most, Listened = Listened }

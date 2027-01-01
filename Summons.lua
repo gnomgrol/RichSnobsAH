@@ -17,7 +17,7 @@
 -- first two optional:
 --
 --   Open(), Close()           you start or stop selling
---   Changed()                 your price, place or free seats are others
+--   Changed()                 your price or place are others, or you are busy or no longer
 --   Accept(ride, seconds)     you take them, with the invite about then
 --   Refuse(ride, reason)      "price", "full", "closed", "busy"
 --   Queue(ride, position)     their place in line
@@ -54,6 +54,7 @@ local INVITE_LASTS = 60      -- seconds an invite may stay without an answer
 local OFFER_LASTS = 125      -- the same for a summon; the game's own box lasts 2 minutes
 local RAN_OUT = 115          -- seconds after which a no is that box closing by itself
 local NOT_CAST = 1.5         -- seconds after your click in which the cast has to start
+local NO_CAST = "Not cast"   -- what stands at a rider then
 local PROOF = 1.5            -- seconds after the ritual in which the shard goes or the summon shows
 local TRADE_AFTER = 1        -- seconds after they land until the trade opens
 local TRADE_AGAIN = 20       -- seconds until it is opened once more
@@ -975,7 +976,7 @@ function Summons:Clicked(ride)
     cast = { ride = ride, clicked = GetTime(), shards = Shards(), answer = member and Answered(member.unit) }
     local this = cast
     C_Timer.After(NOT_CAST, function()
-        if cast == this and not this.started then Broke("Not cast") end
+        if cast == this and not this.started then Broke(NO_CAST) end
     end)
 end
 
@@ -1016,7 +1017,7 @@ end)
 
 local function Stopped(unit, _, spell)
     if not cast or cast.ended or not IsRitual(unit, spell) then return end
-    if cast.channel then cast.broken = true else Broke("Not cast") end
+    if cast.channel then cast.broken = true else Broke(NO_CAST) end
 end
 addon:On("UNIT_SPELLCAST_FAILED", function(unit, id, spell)
     -- A second press during the ritual fails as well and means nothing.
@@ -1164,11 +1165,12 @@ local function CanCast(ride)
     return ride.state == "waiting" and member and member.online and not ride.walked
 end
 
--- Who of them is summoned next: the first in the list, those who missed one last.
-local function NextOf(list, busy)
+-- Who of them is summoned next: the first in the list, those who missed one last. With
+-- money to take not one at whom the cast didn't even start, or it may never end.
+local function NextOf(list, ready)
     local best
     for _, ride in ipairs(list) do
-        if CanCast(ride) and not (busy and ride.note) and (not best or (ride.missed or 0) < (best.missed or 0)) then
+        if CanCast(ride) and not (ready and ride.note == NO_CAST) and (not best or (ride.missed or 0) < (best.missed or 0)) then
             best = ride
         end
     end
@@ -1178,15 +1180,18 @@ end
 -- { kind, ride, macro, leaving }: "summon" and "remove" are macros, "accept" takes
 -- the trade, "trade", "invite" and "raid" (without a ride) are plain clicks. Nil when
 -- there is nothing to do.
--- A summon goes before the trade, for the ritual takes the time. Those who paid
--- leave with the next summon, by its macro.
+-- A summon goes before everything else, and nothing waits for whoever is slow to
+-- trade: the ritual leaves the time for it. Those who paid leave with the next
+-- summon, by its macro.
 function Summons:Next()
     ReadTrade()
     local busy = trade and trade.ride
+    local ready = busy and (busy.state ~= "paid" or busy.over) and not trade.giving and not trade.mine
+        and trade.money > 0 and trade.money >= self:Due(busy)
     local leaving, lines, out, stays = {}, {}, nil, nil
     if Leads() then
         for _, ride in ipairs(rides) do
-            local member = ride.state == "paid" and members[ride.key]
+            local member = ride.state == "paid" and (ride ~= busy or ride.out) and members[ride.key]
             local line = member and "/uninvite " .. member.name
             if line and #table.concat(lines, "\n") + #line < 180 then
                 lines[#lines + 1] = line
@@ -1196,26 +1201,18 @@ function Summons:Next()
             end
         end
     end
-    if out then return { kind = "remove", ride = out, macro = table.concat(lines, "\n"), leaving = leaving } end
-    -- The ritual runs while you trade. One that just failed waits for the trade, or
-    -- it would keep you from the money.
     -- Clickers go first, for the others need them at the portal.
     for _, list in ipairs(cast and {} or { lifts, rides }) do
-        local ride = NextOf(list, busy)
+        local ride = NextOf(list, ready)
         if ride then
             lines[#lines + 1] = "/target [@" .. members[ride.key].unit .. "]"
             lines[#lines + 1] = "/cast " .. (C_Spell.GetSpellName(RITUAL) or "Ritual of Summoning")
             return { kind = "summon", ride = ride, macro = table.concat(lines, "\n"), leaving = leaving }
         end
     end
-    if busy then
-        if (busy.state ~= "paid" or busy.over) and not trade.giving and not trade.mine
-            and trade.money > 0 and trade.money >= self:Due(busy) then
-            return { kind = "accept", ride = busy }
-        end
-        return nil
-    end
-    for _, ride in ipairs(rides) do
+    if ready then return { kind = "accept", ride = busy } end
+    if out then return { kind = "remove", ride = out, macro = table.concat(lines, "\n"), leaving = leaving } end
+    for _, ride in ipairs(trade and {} or rides) do
         if ride.state == "landed" and members[ride.key] and ride.trades >= TRADE_TRIES and Near(members[ride.key].unit) then
             return { kind = "trade", ride = ride }
         end
