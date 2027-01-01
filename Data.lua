@@ -105,7 +105,7 @@ local function Defaults()
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
-        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {},
+        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {},
             texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", thanks = "ty!", tip = "" } },
                            -- selling summons without Wuber (Summons.lua): price, copper;
                            -- clickers[place in lower case] = their names; rides and gold: how
@@ -117,7 +117,8 @@ local function Defaults()
                            -- your summons as riders are told, and the last day each rider
                            -- counted, see SummonsWuber.lua; name = what riders see instead of
                            -- your character's name, "" for that; ignored = the names of those
-                           -- you don't want as riders again; texts: what you post and whisper, ""
+                           -- you don't want as riders again; strays = the last who asked for
+                           -- a place you weren't at, see Summons.lua; texts: what you post and whisper, ""
                            -- for nothing, tip when they paid more than you asked;
                            -- also: place = where you summon to, nil for where you stand; post =
                            -- the chat channel you post in; spot = where you moved the window,
@@ -152,6 +153,12 @@ function addon:InitDB()
     -- The hotkey as saved before it moved to Options: its button took the
     -- first key pressed, clicked or not.
     db.hotkey = nil
+
+    -- Your clickers, saved under the zone when Blackrock Mountain still went by it.
+    local clickers = db.summons.clickers
+    if clickers["burning steppes"] and not clickers["blackrock mountain"] then
+        clickers["blackrock mountain"], clickers["burning steppes"] = clickers["burning steppes"], nil
+    end
 
     local now = time()
     for itemID, price in pairs(db.prices) do

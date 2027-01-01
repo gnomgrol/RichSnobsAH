@@ -61,6 +61,8 @@ local THROTTLED = 10         -- seconds without a message once the game refused 
 local SUMMON_TIME = 20       -- seconds a summon of yours takes, as riders are told; Wuber drops less
 local MOST_SERVED = 99999    -- a higher count is no count to Wuber
 local ASKED_AGAIN = 10       -- seconds in which a rider gets the same offer only once
+local ASKED_LATELY = 330     -- seconds after a rider's question in which they hear of a change; they ask every 5 minutes at most
+local TOLD_AGAIN = 10        -- seconds until the same rider hears of the next one
 local NEW_RIDERS = 6         -- riders you answer in ANSWERS_IN seconds who ask a whole channel
 local ANSWERS_IN = 60
 local FEW = 3                -- drivers who answer such a question between them
@@ -89,7 +91,8 @@ local lastTry, loadedAt = -TRY_EVERY, 0
 local outbox = {}            -- messages to go: { text, kind, to, about }
 local tokens, tokensAt = BURST, 0
 local quietTill, lastOnChannel = 0, -CHANNEL_GAP
-local answered = {}          -- [rider key] = { at, what }: your last offer to them
+local answered = {}          -- [rider key] = { address, asked, at, what, stands, gone }: riders who asked you by whisper,
+                             -- your last offer to them, and what they believe of you, see Stands
 local newRiders = {}         -- when you answered riders who asked a whole channel
 local looked = {}            -- [i] = when you asked this channel who is there
 local server                 -- your server's number
@@ -99,6 +102,244 @@ local counts = { sent = 0, looking = 0 } -- since you opened: offers sent, rider
 local lookers = {}           -- [their key] = true; a rider's Wuber asks again and again
 local wishes = {}            -- [rider key] = { place, price, till }
 local stand = { PREFIX = PREFIX, drivers = {}, Drive = {}, DriverList = {}, channels = {} }
+
+--------------------------------------------------------------------------------
+-- Where you stand, by Wuber's name for it: riders look for that one
+--------------------------------------------------------------------------------
+
+local NEAR = 0.08          -- how much of a zone's map counts as being at a spot
+local TOWN = 250           -- yards around a flight master that count as the town
+
+local CITIES = { [1458] = "Undercity", [1454] = "Orgrimmar", [1456] = "Thunder Bluff", [1453] = "Stormwind",
+    [1455] = "Ironforge", [1457] = "Darnassus" }
+
+-- By map: a name, then where it is, along and down in thousandths of the map. A
+-- third number is for an entrance that counts for so many yards only.
+local SPOTS = {
+    [1413] = "Ratchet 627 370;Crossroads 517 300;Razorfen Kraul 420 900;Razorfen Downs 490 940;Wailing Caverns 460 360",
+    [1416] = "City of Dalaran 88 596 250",
+    [1417] = "Hammerfall 735 330",
+    [1418] = "Kargath 40 470;Uldaman 440 120, 665 440 150, 352 110 150",
+    [1420] = "Scarlet Monastery 825 330;Ruins of Lordaeron 632 675 40",
+    [1421] = "Shadowfang Keep 450 680;City of Dalaran 694 457 250",
+    [1422] = "Scholomance 690 730",
+    [1423] = "Light's Hope Chapel 711 486;Stratholme 266 105, 416 165 250",
+    [1424] = "Tarren Mill 620 200;Southshore 505 570",
+    [1425] = "Revantusk Village 780 810",
+    [1426] = "Gnomeregan 240 390",
+    [1427] = "Thorium Point 380 270;Blackrock Mountain 348 853 160, 321 947 160, 268 726 80, 408 956 160",
+    [1428] = "Blackrock Mountain 300 300, 294 383 250, 284 173 150, 223 76 150",
+    [1434] = "Booty Bay 270 770;Grom'gol 325 290;Zul'Gurub 530 170;The Drowned City 216 277 150",
+    [1435] = "Stonard 460 550;Sunken Temple 700 540",
+    [1436] = "The Deadmines 419 728 200",
+    [1437] = "Menethil Harbor 100 600;Excavation Site: Wetlands 507 611 200",
+    [1439] = "Auberdine 370 440",
+    [1440] = "Splintertree Post 735 610;Blackfathom Deeps 140 140",
+    [1441] = "Freewind Post 455 505",
+    [1442] = "Sun Rock Retreat 475 615",
+    [1443] = "Shadowprey Village 255 715;Maraudon 290 620",
+    [1444] = "Camp Mojache 745 430;Feathermoon Stronghold 310 430;Dire Maul 590 450, 648 301 250, 603 301 250, 626 249 250",
+    [1445] = "Brackenwall Village 360 310;Theramore 665 490;Onyxia's Lair 520 760;Alcaz Prison 754 139 150",
+    [1446] = "Gadgetzan 515 285;Zul'Farrak 390 200",
+    [1447] = "Valormok 220 510;Blackmaw Hold 386 332 200, 350 235 200",
+    [1449] = "Marshal's Refuge 435 80;The Shaper's Terrace 482 55 60",
+    [1450] = "Nighthaven 520 400",
+    [1451] = "Cenarion Hold 505 345;Ahn'Qiraj 290 920",
+    [1452] = "Everlook 615 385;Barrow Deeps: Winterspring 498 472 200",
+    [1453] = "Stormwind Stockade 508 670 25, 524 700 25",
+    [1454] = "Ragefire Chasm 526 490 25",
+    [1455] = "The Hall of Thanes 283 476 25",
+    [1458] = "Ruins of Lordaeron 725 115 40",
+    [2482] = "The Barrow Deeps 689 625 200;Hyjal Summit 898 327 200",
+    [2521] = "Valanaar 622 726 250",
+    [2548] = "Krol'dok Stronghold 375 382 150",
+}
+
+-- The flight masters by continent: yards north and west, and the side if not both.
+local TOWNS = {
+    [0] = [[
+Sentinel Hill -10629 1037 A;Lakeshire -9429 -2231 A;Menethil Harbor -3792 -783 A;Thelsamar -5422 -2930 A;
+The Sepulcher 479 1537 H;Darkshire -10515 -1262 A;Tarren Mill 0 -860 H;Southshore -711 -515 A;
+Refuge Pointe -1240 -2515 A;Hammerfall -916 -3497 H;Booty Bay -14444 510, -14473 464;Grom'gol -12414 146 H;
+Kargath -6634 -2180 H;Aerie Peak 284 -2003 A;Nethergarde Keep -11112 -3436 A;Stonard -10457 -3279 H;
+Chillwind Camp 931 -1430 A;Light's Hope Chapel 2271 -5341, 2327 -5287;Flame Crest -7504 -2187 H;
+Morgan's Vigil -8365 -2738 A;Thorium Point -6553 -1168, -6555 -1100;Revantusk Village -635 -4720 H;
+Rog'mar -7924 -4783 H;Tidegear Coast -4376 865 A;Powderfuse Port -8157 -5725, -8180 -5616;Farholde Keep -9104 -4830 A]],
+    [1] = [[
+Crossroads -442 -2596 H;Auberdine 6341 558 A;Rut'theran Village 8644 841 A;Astranaar 2827 -289 A;
+Sun Rock Retreat 967 1040 H;Freewind Post -5408 -2414 H;Thalanaar -4492 -776 A;Theramore -3825 -4517 A;
+Stonetalon Peak 2681 1462 A;Nijel's Point 139 1326 A;Shadowprey Village -1768 3264 H;
+Gadgetzan -7224 -3735, -7049 -3780;Feathermoon Stronghold -4374 3339 A;Camp Mojache -4420 199 H;Valormok 3662 -4390 H;
+Bloodvenom Post 5068 -337 H;Nighthaven 7459 -2487, 7470 -2123;Everlook 6799 -4742, 6813 -4611;
+Brackenwall Village -3147 -2842 H;Zoram'gar Outpost 3375 997 H;Splintertree Post 2302 -2525 H;
+Talrendis Point 2722 -3881 A;Talonbranch Glade 6206 -1950 A;Cenarion Hold -6811 837, -6762 772;
+Camp Taurajo -2381 -1883 H;Marshal's Refuge -6114 -1143;Ratchet -895 -3773;Summit of Eternity 5283 -3307;
+Tainted Foothills 4394 -2836]],
+}
+
+-- The dungeons by the numbers the game has for their insides.
+local DUNGEONS = [[
+Shadowfang Keep 33;Stormwind Stockade 34;The Deadmines 36;Wailing Caverns 43;Razorfen Kraul 47;Blackfathom Deeps 48;
+Uldaman 70;Gnomeregan 90;Sunken Temple 109;Razorfen Downs 129;Scarlet Monastery 189;Zul'Farrak 209;
+Blackrock Mountain 229 230 409 469;Onyxia's Lair 249;Scholomance 289;Zul'Gurub 309;Stratholme 329;Maraudon 349;
+Ragefire Chasm 389;Dire Maul 429;Ahn'Qiraj 509 531;City of Dalaran 2959;The Drowned City 2970;Blackmaw Hold 2974;
+Hyjal Summit 2981;Alcaz Prison 2994;Excavation Site: Wetlands 2998;Ruins of Lordaeron 2999;The Shaper's Terrace 3001;
+Krol'dok Stronghold 3039;The Barrow Deeps 3052;The Hall of Thanes 3065]]
+
+-- What the game calls some of them.
+local ALSO = [[
+Stormwind City=Stormwind;Moonglade=Nighthaven;Theramore Isle=Theramore;Grom'gol Base Camp=Grom'gol;
+Temple of Atal'Hakkar=Sunken Temple;Caverns of Time=Tanaris;Blackrock Depths=Blackrock Mountain;
+Blackrock Spire=Blackrock Mountain;Molten Core=Blackrock Mountain;Blackwing Lair=Blackrock Mountain;
+Ruins of Ahn'Qiraj=Ahn'Qiraj;Temple of Ahn'Qiraj=Ahn'Qiraj;Ahn'Qiraj Temple=Ahn'Qiraj]]
+
+local ZONES, CONTINENTS = { 1411, 1458 }, { [1414] = true, [1415] = true } -- the first and the last map, and two between
+
+-- What Wuber says at two entrances, which are right beside another place.
+local BESIDES = { ["The Shaper's Terrace"] = "Marshal's Refuge", ["Ruins of Lordaeron"] = "Undercity" }
+
+local spots, entrances, towns, dungeons, named = {}, {}, { [0] = {}, [1] = {} }, {}, {}
+local unsaid = {}            -- [name] = true: a town for which Wuber says the zone
+local found, foundAt         -- where you stand, and when you did
+
+local function Bare(name) return (name:lower():gsub("^the ", "")) end
+
+for map, text in pairs(SPOTS) do
+    spots[map], entrances[map] = {}, {}
+    for name, points in text:gmatch("([^;%d]+) ([%d ,]+)") do
+        for x, y, yards in points:gmatch("(%d+) (%d+) ?(%d*)") do
+            local list = yards == "" and spots[map] or entrances[map]
+            list[#list + 1] = { name = name, x = tonumber(x) / 1000, y = tonumber(y) / 1000,
+                reach = tonumber(yards) or NEAR }
+            if yards == "" then named[Bare(name)] = name end
+        end
+    end
+end
+for continent, text in pairs(TOWNS) do
+    for name, points in text:gmatch("%s*([^;%d%-]+) (%-?%d[^;]*)") do
+        for x, y, side in points:gmatch("(%-?%d+) (%-?%d+) ?(%a*)") do
+            local list = towns[continent]
+            list[#list + 1] = { name = name, x = tonumber(x), y = tonumber(y), reach = TOWN,
+                side = side ~= "" and side or nil }
+        end
+        if not named[Bare(name)] then named[Bare(name)], unsaid[name] = name, true end
+    end
+end
+for name, numbers in DUNGEONS:gmatch("%s*([^;%d]+) ([%d ]+)") do
+    for number in numbers:gmatch("%d+") do dungeons[tonumber(number)] = name end
+end
+for _, name in pairs(CITIES) do named[Bare(name)] = name end
+for theirs, name in ALSO:gmatch("%s*([^;=]+)=([^;]+)") do named[Bare(theirs)] = name end
+
+-- The nearest of these that reaches there; yours, when they have sides.
+local function Nearest(list, x, y, yours)
+    local best, least
+    for _, spot in ipairs(list or {}) do
+        local away = math.sqrt((spot.x - x) ^ 2 + (spot.y - y) ^ 2)
+        if away <= spot.reach and (not least or away < least) and (not spot.side or spot.side == yours) then
+            best, least = spot.name, away
+        end
+    end
+    return best
+end
+
+-- A point of a map in the world: the continent, and the yards north and west.
+local function World(map, x, y)
+    local continent, at = C_Map.GetWorldPosFromMapPos(map, CreateVector2D(x, y))
+    if at then return continent, at:GetXY() end
+end
+
+local function EntranceAt(map, x, y)
+    local list = entrances[map]
+    if not list or #list == 0 then return nil end
+    local _, north, west = World(map, x, y)
+    if not north then return nil end
+    for _, spot in ipairs(list) do
+        if not spot.world then
+            _, spot.x, spot.y = World(map, spot.x, spot.y)
+            spot.world = true
+        end
+    end
+    return Nearest(list, north, west)
+end
+
+local function TownAt(map, x, y)
+    local continent, north, west = World(map, x, y)
+    return north and Nearest(towns[continent], north, west, UnitFactionGroup("player") == "Horde" and "H" or "A")
+end
+
+local function Find()
+    local map, x, y = Summons:Position()
+    local area, zone = Plain(GetSubZoneText()) or "", Plain(GetRealZoneText()) or ""
+    local entrance = y and EntranceAt(map, x, y)
+    -- Below these ruins is the city.
+    if entrance == "Ruins of Lordaeron" and CITIES[map] and area ~= entrance and IsIndoors() then entrance = nil end
+    return entrance or dungeons[Plain((select(8, GetInstanceInfo())))] or named[Bare(area)] or CITIES[map]
+        or y and (Nearest(spots[map], x, y) or TownAt(map, x, y)) or named[Bare(zone)] or (zone ~= "" and zone or area)
+end
+
+-- Every driver in a list asks, so it is found once a frame.
+function Summons:Here()
+    if foundAt ~= GetTime() then found, foundAt = Find(), GetTime() end
+    return found
+end
+
+-- The place a driver there means. At an entrance, and at a town older copies
+-- don't know, Wuber only says the zone.
+function Summons.Meant(place, map, x, y)
+    place = named[Bare(place)] or place
+    local info = map and C_Map.GetMapInfo(map)
+    local zone = info and info.name
+    if not zone then return place end
+    zone = CITIES[map] or named[Bare(zone)] or zone
+    if place == "Unknown" then place = Nearest(spots[map], x, y) or zone end
+    local entrance = EntranceAt(map, x, y)
+    if entrance and (place == zone or place == BESIDES[entrance]) then return entrance end
+    local town = place == zone and TownAt(map, x, y)
+    return town and unsaid[town] and town or place
+end
+
+local places                 -- [name in lower case] = { name, maps = { [map] = true }, zone = whether it is one }
+
+local function Known(name)
+    if not places then
+        places = {}
+        local function Add(place, map, zone)
+            place = named[Bare(place)] or place
+            local entry = places[Bare(place)] or { name = place, maps = {} }
+            places[Bare(place)], entry.zone = entry, entry.zone or zone
+            if map then entry.maps[map] = true end
+        end
+        local function AddMap(map)
+            local info = C_Map.GetMapInfo(map)
+            if info and info.name then Add(CITIES[map] or info.name, map, true) end
+        end
+        for map = ZONES[1], ZONES[2] do
+            if not CONTINENTS[map] then AddMap(map) end
+        end
+        for map in pairs(SPOTS) do
+            AddMap(map)
+            for _, spot in ipairs(spots[map]) do Add(spot.name, map) end
+            for _, spot in ipairs(entrances[map]) do Add(spot.name, map) end
+        end
+        for _, place in pairs(named) do Add(place) end
+    end
+    return places[Bare(named[Bare(name)] or name)]
+end
+
+-- Whether whoever asks for a summon there wants to another place than yours: its
+-- name then, nil for yours and for names unknown here. A zone and a spot in it are
+-- the same, for it depends on their copy which of the two they see.
+function Summons:Elsewhere(name)
+    local there, mine = Known(name), Known(self:Place()) or Known(self:Here())
+    if not there or not mine or there == mine then return nil end
+    if BESIDES[there.name] == mine.name or BESIDES[mine.name] == there.name then return nil end
+    for map in pairs(there.maps) do
+        if mine.maps[map] and (there.zone or mine.zone) then return nil end
+    end
+    if Known(self:Here()) == mine and Known(Plain(GetRealZoneText()) or "") == there then return nil end
+    return there.name
+end
 
 --------------------------------------------------------------------------------
 -- Sending
@@ -346,14 +587,45 @@ function net:Wishes()
     return out
 end
 
+-- What a rider has to know of you to ask for the right thing.
+local function Stands() return Summons:IsOpen() and Summons:Place() .. "~" .. addon.db.summons.price or "closed" end
+
+-- D, or X while you don't sell.
+local function TellRider(key, rider, now)
+    local text, what
+    if Summons:IsOpen() then text, what = Offer() end
+    rider.at, rider.what, rider.stands = now, what, Stands()
+    Send(text or Message("X"), "WHISPER", rider.address, "D:" .. key)
+end
+
 local function Answer(address)
     local key, now = Key(address), GetTime()
     if not key or not Summons:IsOpen() or Summons:IsIgnored(key) then return end
-    local text, what = Offer()
     local last = answered[key]
-    if last and last.what == what and now - last.at < ASKED_AGAIN then return end
-    answered[key] = { at = now, what = what }
-    Send(text, "WHISPER", address, "D:" .. key)
+    if last and last.what == select(2, Offer()) and now - last.at < ASKED_AGAIN then
+        last.asked = now
+        return
+    end
+    answered[key] = { address = address, asked = now }
+    TellRider(key, answered[key], now)
+end
+
+-- A rider who is on none of your channels only knows what you whispered them. They
+-- hear of another place or price and that you stopped, one a second and only when
+-- nothing else waits; before, they came for the old place for minutes.
+local function TellChange(now)
+    if outbox[1] then return end
+    local stands, next = Stands(), nil
+    for key, rider in pairs(answered) do
+        if now - rider.asked > ASKED_LATELY then
+            answered[key] = nil
+        elseif rider.stands ~= stands and not rider.gone and not Summons:Ride(key)
+            and (stands == "closed" or now - rider.at >= TOLD_AGAIN)
+            and (not next or rider.asked > answered[next].asked) then
+            next = key
+        end
+    end
+    if next then TellRider(next, answered[next], now) end
 end
 
 -- A rider asks everybody on a channel. Three drivers are enough for them, so
@@ -435,6 +707,8 @@ end
 
 local STATES = { open = true, busy = true, paused = true }
 
+local function Whole(text) return tonumber(((text or ""):match("^%d%d?%d?%d?%d?$"))) end
+
 local function HeardOffer(address, key, fields, i)
     local price, hour = tonumber(fields[5]) or 0, fields[33] == "1"
     local kind, number = (fields[32] or ""):match("^(%u)(%d+)$")
@@ -451,16 +725,16 @@ local function HeardOffer(address, key, fields, i)
         heard[i] = heard[i] or {}
         heard[i][key] = state == "open" and GetTime() or nil
     end
-    local name, place, before = Person(address), fields[1], stand.drivers[key]
-    local map, x, y = tonumber(fields[2]), (tonumber(fields[3]) or 0) / 1000, (tonumber(fields[4]) or 0) / 1000
+    local map, x, y = Whole(fields[2]), (Whole(fields[3]) or 0) / 1000, (Whole(fields[4]) or 0) / 1000
+    local name, place, before = Person(address), Summons.Meant(fields[1], map, x, y), stand.drivers[key]
     local queue, ahead = tonumber(fields[13]) or 0, tonumber(fields[28]) or 0
     stand.drivers[key] = { key = key, name = name, addr = address, dest = place, map = map, x = x, y = y, price = price,
         state = state, queue = queue, ahead = ahead, seats = tonumber(fields[9]), wuberHour = hour, heard = GetTime(),
         avgSummon = tonumber(fields[21]), rank = tonumber(fields[22]), speaksOn = tonumber(fields[27]),
         ver = fields[11] ~= "" and fields[11] or nil,
         prices = addon.Wuber.Remember(before and before.prices, { price = price, dest = place, wuberHour = hour }) }
-    Summons:Driver(net, { key = key, name = name, address = address, place = place, price = price, state = state,
-        map = map, x = x, y = y, riders = queue + ahead, channel = WORDS[tonumber(fields[27]) or i or 0] })
+    Summons:Driver(net, { key = key, name = name, address = address, place = place, said = fields[1],
+        price = price, state = state, map = map, x = x, y = y, riders = queue + ahead, channel = WORDS[tonumber(fields[27]) or i or 0] })
 end
 
 -- A rider waits for a driver to a place. One at yours hears your offer.
@@ -598,7 +872,6 @@ end
 function net:Open()
     addon.db.summons.sells[UnitGUID("player")] = true
     wipe(said)
-    wipe(answered)
     wipe(seen)
     counts.sent, counts.looking, lookers = 0, 0, {}
 end
@@ -620,7 +893,7 @@ function net:Book(port)
     port.id = ""
     for _ = 1, 6 do port.id = port.id .. string.char(math.random(97, 122)) end
     port.askedAt = GetTime()
-    Whisper(port.address, nil, "R", port.id, port.place, port.price, 0, 0, SPEAKS)
+    Whisper(port.address, nil, "R", port.id, port.said, port.price, 0, 0, SPEAKS)
 end
 
 function net:Unbook(port) Whisper(port.address, nil, "C", port.id) end
@@ -634,7 +907,7 @@ local function LookAtBooking(now)
         Summons:PortNews("over", "No answer")
     elseif port.state == "asked" and not port.again and age > BOOK_AGAIN then
         port.again = true
-        Whisper(port.address, nil, "R", port.id, port.place, port.price, 0, 0, SPEAKS)
+        Whisper(port.address, nil, "R", port.id, port.said, port.price, 0, 0, SPEAKS)
     elseif age > BOOK_SILENT then
         Summons:PortNews("over", "No answer")
     end
@@ -644,8 +917,15 @@ function net:Accept(ride, seconds)
     if ride.id then Whisper(ride.address, "A", "A", ride.id, ride.price, seconds) end
 end
 
+-- To whoever hears "closed" you were open, or at another place, so how it is goes
+-- with it.
 function net:Refuse(ride, reason)
-    if ride.id then Whisper(ride.address, "N", "N", ride.id, reason) end
+    if not ride.id then return end
+    Whisper(ride.address, "N", "N", ride.id, reason)
+    if reason == "closed" then
+        local now = GetTime()
+        answered[ride.key] = { address = ride.address, asked = now, at = now - TOLD_AGAIN }
+    end
 end
 
 function net:Queue(ride, position)
@@ -664,10 +944,8 @@ function net:Tick(now)
     if Summons.looking then self:Look() end
     if Summons:IsOpen() then Advertise(now) end
     LookAtBooking(now)
+    TellChange(now)
     Flush(now)
-    for key, last in pairs(answered) do
-        if now - last.at > ASKED_AGAIN then answered[key] = nil end
-    end
 end
 
 --------------------------------------------------------------------------------
@@ -814,6 +1092,15 @@ addon:Listen("LOGIN", function()
         AddFilter("CHAT_MSG_CHANNEL_NOTICE", function(_, _, _, _, _, _, _, _, _, _, base)
             base = Plain(base)
             return type(base) == "string" and index[base:lower()] ~= nil
+        end)
+        -- Nor that a rider logged out before they heard of a change.
+        local nobody = "^" .. ERR_CHAT_PLAYER_NOT_FOUND_S:gsub("%p", "%%%0"):gsub("%%%%s", "(.+)") .. "$"
+        AddFilter("CHAT_MSG_SYSTEM", function(_, _, text)
+            text = Plain(text)
+            local rider = type(text) == "string" and answered[Key(text:match(nobody)) or ""]
+            if not rider or GetTime() - rider.at > TOLD_AGAIN then return false end
+            rider.gone = true
+            return true
         end)
     end
 end)

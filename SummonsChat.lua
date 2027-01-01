@@ -44,6 +44,13 @@ local function Asks(text)
     return asks, clear and (not offer or offer >= addon.db.summons.price)
 end
 
+-- The place they name: "wtb summon to everlook for 1g 50s" is what riders' Wuber
+-- whispers, "summon everlook" what this addon does.
+local function PlaceIn(words)
+    local place = words:match("summon to (.+)") or words:match("^summon (.+)")
+    return place and strtrim((place:gsub(" for %d.*", ""):gsub(" from .*", ""):gsub(" pl[sz]$", ""):gsub(" please$", "")))
+end
+
 addon:On("CHAT_MSG_WHISPER", function(text, sender)
     if not Summons:IsOpen() and not Summons:Late() then return end
     text, sender = Plain(text), Plain(sender)
@@ -62,7 +69,7 @@ addon:On("CHAT_MSG_WHISPER", function(text, sender)
             addon:Fire("SUMMONS")
             return
         end
-        Summons:Request(net, { key = key, name = Person(sender), address = sender, said = text,
+        Summons:Request(net, { key = key, name = Person(sender), address = sender, said = text, place = PlaceIn(words),
             sure = SURE[words] or sure or Summons:IsAway(key) })
     end
 end)

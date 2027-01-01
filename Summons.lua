@@ -76,6 +76,7 @@ local SAME_NOTE = 45         -- seconds in which the same line is only counted u
 local ANSWERED = 3           -- seconds in which the game says whether an invite got through
 local AGAIN = { 4, 8, 15, 30, 30, 30 } -- seconds until somebody in another group is invited once more
 local PORT_OVER = 25         -- seconds the end of a booking stays to be read
+local STRAYS = 20            -- kept of those who asked for a place you weren't at
 Summons.LOWEST = 10000       -- riders with Wuber don't see a driver who asks less
 
 local rides = {}             -- in the order they asked
@@ -129,27 +130,7 @@ end
 
 local function Settings() return addon.db.summons end
 
--- Places people ask for by the name of the spot and not of the zone.
-local SPOTS = {}
-for spot in ([[
-Gadgetzan;Booty Bay;Everlook;Ratchet;Light's Hope Chapel;Theramore Isle;Feathermoon Stronghold;Nijel's Point;
-Aerie Peak;Southshore;Menethil Harbor;Chillwind Camp;Nethergarde Keep;Morgan's Vigil;Thorium Point;Cenarion Hold;
-Marshal's Refuge;Talonbranch Glade;Talrendis Point;Astranaar;Auberdine;Sentinel Hill;Darkshire;Lakeshire;Thelsamar;
-Refuge Pointe;Stonetalon Peak;Thalanaar;Blackrock Mountain;Maraudon;Dire Maul;Zul'Farrak;Uldaman;Stratholme;Scholomance;
-The Scarlet Monastery;Caverns of Time;Zul'Gurub;The Temple of Atal'Hakkar;Gnomeregan;Kargath;Stonard;Orgrimmar;Crossroads;
-Splintertree Post;Camp Taurajo;Camp Mojache;Freewind Post;Shadowprey Village;Tarren Mill;Hammerfall;Revantusk Village;
-Grom'gol Base Camp;Flame Crest;Bloodvenom Post;Valormok;Zoram'gar Outpost;Sun Rock Retreat;Brackenwall Village]]):gmatch("[^;]+") do
-    SPOTS[strtrim(spot):lower()] = true
-end
-
--- The name riders look for where you stand.
-function Summons:Here()
-    local spot = Plain(GetSubZoneText()) or ""
-    if SPOTS[spot:lower()] then return spot end
-    local zone = Plain(GetRealZoneText()) or ""
-    return zone ~= "" and zone or spot
-end
-
+-- The place you sell for; Here, where you stand, is in SummonsWuber.lua.
 function Summons:Place() return Settings().place or self:Here() end
 
 -- Where you stand: the map, and how far along and down it, from 0 to 1.
@@ -647,9 +628,21 @@ local function Fare(offered)
     return till and GetTime() < till and offered or nil
 end
 
+-- Somebody who wants to a place you aren't at, for their addon still has you there
+-- or they mistook you. What they asked is kept, to see where that comes from.
+local function Stray(net, who, elsewhere)
+    local settings = Settings()
+    table.insert(settings.strays, 1, { at = time(), name = who.name, net = net.name, asked = who.place, price = who.price,
+        said = who.said, place = Summons:Place(), fixed = settings.place ~= nil })
+    settings.strays[STRAYS + 1] = nil
+    if net.Refuse then net:Refuse(who, "closed") end
+    Summons:Note(("%s asks for %s"):format(who.name, elsewhere), "bad")
+end
+
 -- who: { key, name, address, id, price, place, channel, sure, said, grouped }.
 -- sure: it can be nothing but a request; said: their words; grouped: they're in
--- another group and will ask again. Without a price they take yours.
+-- another group and will ask again. Without a price they take yours, without a
+-- place they come to yours.
 function Summons:Request(net, who)
     if self:IsClicker(who.key) then
         -- One of yours says "inv".
@@ -699,6 +692,8 @@ function Summons:Request(net, who)
         if net.Refuse then net:Refuse(who, "closed") end
         return
     end
+    local elsewhere = who.place and self:Elsewhere(who.place)
+    if elsewhere then return Stray(net, who, elsewhere) end
     local fare = Fare(who.price)
     if not fare or #rides >= EVERYONE then
         if net.Refuse then net:Refuse(who, fare and "full" or "price") end
@@ -1353,8 +1348,8 @@ function Summons:Book(driver)
     if port and not port.over or IsInGroup() then return end
     local net = nets[driver.net]
     if not (net and net.Book) then return self:WhisperPort(driver) end
-    port = { key = driver.key, name = driver.name, address = driver.address, place = driver.place, price = driver.price,
-        net = net, state = "asked", at = GetTime() }
+    port = { key = driver.key, name = driver.name, address = driver.address, place = driver.place,
+        said = driver.said, price = driver.price, net = net, state = "asked", at = GetTime() }
     net:Book(port)
     Draw()
 end

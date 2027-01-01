@@ -21,6 +21,22 @@ for name, color in pairs(Wuber.TONES) do TONES[color] = C[name] end
 local Money = Flat.Money
 local function Same(a, b) return a:lower() == b:lower() end
 
+-- A box at the top left that filters a page's list while you type; page.find is
+-- what stands in it, in lower case.
+local function Search(page, frame, width, hint)
+    page.find = ""
+    page.search = Flat.Input(frame, width, 28, function(text)
+        page.find = strtrim(text):lower()
+        Summons.Draw()
+    end, true)
+    page.search:SetPoint("TOPLEFT")
+    page.search:SetTextInsets(28, 10, 0, 0)
+    page.search.hint:SetPoint("LEFT", 28, 0)
+    page.search.hint:SetText(hint)
+    local icon = Flat.Icon(page.search, "search", 14, C.dim)
+    icon:SetPoint("LEFT", 9, 0)
+end
+
 local function Page(name, ticks)
     local page = { name = name, ticks = ticks }
     Pages[#Pages + 1] = page
@@ -400,16 +416,7 @@ local function Before(order)
 end
 
 function everywhere:Create(frame)
-    self.search = Flat.Input(frame, 190, 28, function(text)
-        self.find = strtrim(text):lower()
-        Summons.Draw()
-    end, true)
-    self.search:SetPoint("TOPLEFT")
-    self.search:SetTextInsets(28, 10, 0, 0)
-    self.search.hint:SetPoint("LEFT", 28, 0)
-    self.search.hint:SetText("Place or driver")
-    local icon = Flat.Icon(self.search, "search", 14, C.dim)
-    icon:SetPoint("LEFT", 9, 0)
+    Search(self, frame, 190, "Place or driver")
     self.order = Flat.Choice(frame, ORDERS, function(index)
         addon.db.summons.order = index
         Summons.Draw()
@@ -439,7 +446,7 @@ function everywhere:Create(frame)
 end
 
 function everywhere:Draw()
-    local port, find = Summons:Port(), self.find or ""
+    local port, find = Summons:Port(), self.find
     self.pins:SetOn(not addon.db.summons.noPins)
     self.port:SetShown(port ~= nil)
     self.list:SetPoint("TOPLEFT", 0, port and -82 or -38)
@@ -609,11 +616,12 @@ local function PlaceTip(tip, row)
     local data = row.data
     -- Over an hour's cell the numbers are of that hour.
     local x = GetCursorPosition() / row:GetEffectiveScale() - row:GetLeft() - HOURS_LEFT
-    local clock = math.floor(x / HOUR)
-    local hour = data.hours and x >= 0 and clock < 24 and (data.hours[clock] or false)
-    tip:Title(hour ~= nil and ("%s, %d:00"):format(data.name, clock) or data.name)
-    if hour == false then return tip:Line("No data") end
-    local from = hour or data
+    local clock = data.hours and math.floor(x / HOUR)
+    if clock and (clock < 0 or clock > 23) then clock = nil end
+    tip:Title(clock and ("%s, %d:00"):format(data.name, clock) or data.name)
+    local from = data
+    if clock then from = data.hours[clock] end
+    if not from then return tip:Line("No data") end
     if from.seconds then tip:Row("Rides", ("%d in %s"):format(from.rides, VIEW.Listened(from.seconds))) end
     if from.mine and from.mine > 0 then tip:Row("Your rides", tostring(from.mine)) end
     tip:Row("Rides/h", Rate(from.perHour))
@@ -673,11 +681,12 @@ end
 
 function places:Create(frame)
     self.sort, self.period = "yours", 1
+    Search(self, frame, 150, "Place")
     self.choice = Flat.Choice(frame, { "Last hour", "7 days", "All" }, function(index)
         self.period = index
         Summons.Draw()
     end)
-    self.choice:SetPoint("TOPLEFT")
+    self.choice:SetPoint("LEFT", self.search, "RIGHT", 10, 0)
     self.choice:Mark(1)
     self.heads = {}
     for i, column in ipairs(COLUMNS) do
@@ -722,14 +731,17 @@ function places:Draw()
     local past, days = self.period > 1, PERIODS[self.period][2]
     local rows, list = nil, {}
     if past then rows = Wuber:Past(days) else rows = Wuber:Places() end
-    for i, row in ipairs(rows) do list[i] = row end
+    for _, row in ipairs(rows) do
+        if row.name:lower():find(self.find, 1, true) then list[#list + 1] = row end
+    end
     local sort = self.sort
     table.sort(list, function(a, b)
         if sort ~= "name" and (a[sort] or -1) ~= (b[sort] or -1) then return (a[sort] or -1) > (b[sort] or -1) end
         return a.name < b.name
     end)
     self.colored = VIEW.FORMATS[sort] and sort or "yours"
-    local most = past and VIEW.Most(list, self.colored) or nil
+    -- Of all places, so that a search changes no color.
+    local most = past and VIEW.Most(rows, self.colored) or nil
     self.most = most or 1
     self.clock:SetShown(past)
     self.scale:SetShown(most ~= nil)
@@ -741,7 +753,7 @@ function places:Draw()
     if most then
         self.scale.most:SetText((self.colored == "price" and Short(most) or self.colored == "yours" and Whole(most) or Rate(most)) .. "+")
     end
-    self.list:SetData(list, "No data")
+    self.list:SetData(list, #rows > 0 and "Nothing found" or "No data")
 end
 
 --------------------------------------------------------------------------------
