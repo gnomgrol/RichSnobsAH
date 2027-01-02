@@ -513,6 +513,7 @@ local function Chip(i)
         chip.players:SetPoint("BOTTOM", 0, 7)
         Flat.Hover(chip, Summons.ChannelTip)
         Summons.DressChannel(chip, 6, 6, 3)
+        chip.sign:SetPoint("BOTTOMRIGHT", -5, 9)
         frame.chips[i] = chip
     end
     return chip

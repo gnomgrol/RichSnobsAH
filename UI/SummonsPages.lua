@@ -92,18 +92,17 @@ function Summons.PriceText(data)
 end
 
 -- Whether your prices follow the others by themselves, and which way.
-local MODES = { { text = "Off" }, { text = "Match", mode = "match" }, { text = "Max", mode = "max" } }
+local MODES = { { text = "Off" }, { text = "Undercut", mode = "undercut" }, { text = "Match", mode = "match" },
+    { text = "Max", mode = "max" } }
+local MODE_TEXTS = { mixed = "Mixed" }
+for _, way in ipairs(MODES) do MODE_TEXTS[way.mode or "off"] = way.text end
 
-local function ModeText()
-    for _, way in ipairs(MODES) do
-        if way.mode == addon.db.summons.follow.mode then return way.text end
-    end
-end
+local function ModeText(mode) return MODE_TEXTS[mode or "off"] end
 
 local function AutoMenu(owner)
-    local items = { { text = "Auto price" } }
+    local items, now = { { text = "Auto price" } }, Wuber:AutoPrice()
     for _, way in ipairs(MODES) do
-        items[#items + 1] = { text = way.text, on = way.mode == addon.db.summons.follow.mode, click = function()
+        items[#items + 1] = { text = way.text, on = way.mode == now, click = function()
             Wuber:SetAutoPrice(way.mode)
             Summons.Draw()
         end }
@@ -111,13 +110,20 @@ local function AutoMenu(owner)
     Flat.Menu(owner, items)
 end
 
+local AUTO_TITLES = { undercut = "1s below cheapest", match = "Cheapest other price", max = "Highest shared price",
+    mixed = "Auto price" }
+
 -- Your price on every channel, and the next one where it is about to change.
 local function AutoTip(tip)
-    tip:Title(Wuber:AutoPrice() == "max" and "Highest shared price" or "Cheapest other price")
+    local all = Wuber:AutoPrice()
+    tip:Title(AUTO_TITLES[all])
     for _, channel in ipairs(Wuber:Channels()) do
-        if Wuber.live[channel.word] then
-            local price, left = Wuber:AimOn(channel.word)
-            tip:Row(channel.word, Money((Summons:PriceOn(channel.word)))
+        local word = channel.word
+        if Wuber.live[word] then
+            local price, left = Wuber:AimOn(word)
+            local mode = Wuber:AutoOn(word)
+            tip:Row(word, (all == "mixed" and Flat.Paint((mode and ModeText(mode) or "Manual") .. "  ", C.soft) or "")
+                .. Money((Summons:PriceOn(word)))
                 .. (price and Flat.Paint((", then %s in %s"):format(Money(price), Clock(left)), C.soft) or ""))
         end
     end
@@ -143,17 +149,29 @@ local function DriverTip(tip, row)
 end
 Summons.DriverTip = DriverTip
 
+-- Whether your price follows on a channel a driver is on too.
+local function Follows(data)
+    local both = false
+    for _, word in ipairs(data.channels) do
+        if Wuber.live[word] then
+            if Wuber:AutoOn(word) then return true end
+            both = true
+        end
+    end
+    return not both and Wuber:AutoPrice() ~= nil
+end
+
 -- A driver at your place: match them, ask them to go up, whisper.
 local function DriverMenu(row)
     local data = row.data
     if data.mine then return end
     local mine, why = Wuber.mine, Wuber:AskBlock(data)
     local price = mine and Wuber.Against(data)
-    local differs, auto = mine ~= nil and price ~= data.price, Wuber:AutoPrice()
+    local differs, auto = mine ~= nil and price ~= data.price, Follows(data)
     Flat.Menu(row, {
         { text = differs and ("%s to %s"):format(data.price < price and "Lower" or "Raise", Money(data.price))
             .. (auto and " · Requires auto price off" or "") or "Same price",
-            off = not differs or auto ~= nil, click = function() Wuber:Match(data.price, data) end },
+            off = not differs or auto, click = function() Wuber:Match(data.price, data) end },
         { text = why and "Ask to go up: " .. why or "Ask to go up", off = why ~= nil,
             click = function() Wuber:AskUp(data.key) end },
         { text = "Whisper", click = function() Summons.Tell(data.address) end },
@@ -223,7 +241,7 @@ function Summons.PriceButtons(parent, width, height, kind)
         end
         share:Hide()
         match:Show()
-        match:SetText("Auto " .. ModeText():lower())
+        match:SetText("Auto " .. ModeText(auto):lower())
         match.more:Show()
         match.label:SetPoint("RIGHT", -18, 0)
         match:Fit(width, 12)
@@ -234,9 +252,9 @@ end
 local function MakeHere(row)
     row.name = Cell(row, 10, 190, true, 12, true)
     row.riders = Cell(row, 270, 64)
-    row.channel = Cell(row, 366, 90)
-    row.rate = Cell(row, 440, 60)
-    row.price = Cell(row, 536, 90, false, 12, true)
+    row.channel = Cell(row, 352, 90)
+    row.rate = Cell(row, 420, 60)
+    row.price = Cell(row, 536, 110, false, 12, true)
     row:SetScript("OnClick", DriverMenu)
     Flat.Hover(row, DriverTip)
 end
@@ -293,7 +311,7 @@ function here:Create(frame)
     end
     Flat.Hover(self.tiles[2], StandingsTip)
     Flat.Hover(self.tiles[4], WaitTip)
-    Heads(frame, 138, { { "Driver", 10, true }, { "Riders", 270 }, { "Channel", 366 }, { "Rides/h", 440 }, { "Price", 536 } })
+    Heads(frame, 138, { { "Driver", 10, true }, { "Riders", 270 }, { "Channel", 352 }, { "Rides/h", 420 }, { "Price", 536 } })
     self.list = Flat.List(frame, ROW, MakeHere, DrawHere)
     self.list:SetPoint("TOPLEFT", 0, -156)
     self.list:SetPoint("BOTTOMRIGHT")
@@ -580,36 +598,44 @@ local function PriceOn(data)
     return low, JOINED[data.state] and STANDS[stands] or nil
 end
 
--- Your price on the channel of a card.
+-- Your price on the channel of a card: how it follows the others, or one you set.
 local function ChannelMenu(card)
     local data = card.data
     if not Wuber.stand or not JOINED[data.state] then return end
-    if Wuber:AutoPrice() then return AutoMenu(card) end
     Wuber:Update()
-    local word, items = data.word, {}
-    local low, usual = Wuber:PriceOn(word), addon.db.summons.price
-    local price, own = Summons:PriceOn(word)
-    local listed = not own -- the usual one
+    local word, items = data.word, { { text = "Auto" } }
+    local mode, low, usual = Wuber:AutoOn(word), Wuber:PriceOn(word), addon.db.summons.price
+    local price, listed = Summons:PriceOn(word), false
+    for _, way in ipairs(MODES) do
+        if way.mode then
+            items[#items + 1] = { text = way.text, on = way.mode == mode, click = function()
+                Wuber:SetAutoPrice(way.mode, word)
+                Summons.Draw()
+            end }
+        end
+    end
+    items[#items + 1] = { text = "Manual" }
+    local function Set(to)
+        if Wuber:AutoOn(word) then Wuber:SetAutoPrice(nil, word) end
+        Summons:SetPriceOn(word, math.max(to, Summons.LOWEST))
+        Wuber:Update()
+    end
     local function Item(text, to)
-        listed = listed or to == usual
-        items[#items + 1] = { text = text .. " " .. Money(to), on = price == to, click = function()
-            Summons:SetPriceOn(word, to)
-            Wuber:Update()
-        end }
+        local on = not mode and not listed and price == to
+        listed = listed or on
+        items[#items + 1] = { text = text .. " " .. Money(to), on = on, click = function() Set(to) end }
     end
     if low then
         Item("Match", low)
         if Wuber.MaxPrice(low) ~= low then Item("Max", Wuber.MaxPrice(low)) end
     end
-    items[#items + 1] = { text = "Other price", on = own and price ~= low and not (low and price == Wuber.MaxPrice(low)), click = function()
+    if usual ~= low and not (low and usual == Wuber.MaxPrice(low)) then Item("Usual price", usual) end
+    items[#items + 1] = { text = "Other price", on = not mode and not listed, click = function()
         Flat.Ask(card, word, UI.PlainMoney(price), function(text)
             local to = Summons.ReadPrice(text)
-            if not to then return end
-            Summons:SetPriceOn(word, math.max(to, Summons.LOWEST))
-            Wuber:Update()
+            if to then Set(to) end
         end)
     end }
-    if not listed then Item("Usual price", usual) end
     Flat.Menu(card, items)
 end
 
@@ -632,12 +658,39 @@ local function OfferBar(card, left, right, bottom)
     return bar
 end
 
+-- [how your price follows] = the strokes of its sign: -, = and +, as left, top, width, height.
+local STROKES = { undercut = { { 0, 3, 8, 2 } }, match = { { 0, 1, 8, 2 }, { 0, 5, 8, 2 } },
+    max = { { 0, 3, 8, 2 }, { 3, 0, 2, 8 } } }
+
+-- How your price is set on a channel: one of these, or a dot for one you set there.
+local function Sign(card)
+    local sign = CreateFrame("Frame", nil, card)
+    sign:SetSize(8, 8)
+    sign.dot = Flat.Icon(sign, "dot", 6, C.accent)
+    sign.dot:SetPoint("CENTER")
+    sign.strokes = {}
+    for i = 1, 2 do sign.strokes[i] = Flat.Shape(sign, nil, C.accent, 1, "ARTWORK") end
+    function sign:Mark(what)
+        local strokes = STROKES[what]
+        self.what = what
+        self.dot:SetShown(what == "own")
+        for i, line in ipairs(self.strokes) do
+            local place = strokes and strokes[i]
+            line:SetShown(place ~= nil)
+            if place then
+                line:SetPoint("TOPLEFT", place[1], -place[2])
+                line:SetSize(place[3], place[4])
+            end
+        end
+    end
+    return sign
+end
+
 -- Makes the card of a channel show how your price stands there and change it: a frame,
--- and a dot where it is another than elsewhere. left, right, bottom: the bar's margins.
+-- and the sign of how it is set. left, right, bottom: the bar's margins.
 function Summons.DressChannel(card, left, right, bottom)
     card.bar = OfferBar(card, left, right, bottom)
-    card.own = Flat.Icon(card, "dot", 6, C.accent)
-    card.own:SetPoint("TOPRIGHT", -3, -3)
+    card.sign = Sign(card)
     card:EnableMouse(true)
     card:SetScript("OnMouseUp", ChannelMenu)
 end
@@ -648,7 +701,7 @@ function Summons.MarkChannel(card, data)
     card.ring:SetShown(color ~= nil)
     if color then Flat.Tint(card.ring, color) end
     card.bar:SetShown(data.from ~= nil)
-    card.own:SetShown(JOINED[data.state] and select(2, Summons:PriceOn(data.word)) or false)
+    card.sign:Mark(JOINED[data.state] and (Wuber:AutoOn(data.word) or select(2, Summons:PriceOn(data.word)) and "own") or nil)
     return low, color
 end
 
@@ -676,7 +729,12 @@ local function ChannelTip(tip, card)
     end
     local _, color = PriceOn(data)
     local price, own = Summons:PriceOn(data.word)
-    if color or own and JOINED[data.state] then tip:Row("You", Money(price), color or C.text, C.accent) end
+    local mode = JOINED[data.state] and Wuber:AutoOn(data.word)
+    if mode then
+        local to, left = Wuber:AimOn(data.word)
+        tip:Row("Auto price", ModeText(mode) .. (to and (", then %s in %s"):format(Money(to), Clock(left)) or ""), C.soft)
+    end
+    if color or (own or mode) and JOINED[data.state] then tip:Row("You", Money(price), color or C.text, C.accent) end
     for _, driver in ipairs(Wuber:DriversOn(data.word)) do
         tip:Row(driver.name, Money(Wuber.Theirs(driver, data.word)), driver.state == "open" and C.text or C.dim, C.lit)
     end
@@ -704,6 +762,7 @@ local function ChannelCard(page, i)
         card.price:SetPoint("BOTTOMRIGHT", -8, 11)
         Flat.Hover(card, ChannelTip)
         Summons.DressChannel(card, 10, 8, 5)
+        card.sign:SetPoint("RIGHT", card.price, "LEFT", -6, 0)
         page.cards[i] = card
     end
     return card
@@ -765,7 +824,7 @@ function channels:Draw()
         card.price:SetText(low and Money(low) or "")
         card.price:SetTextColor(unpack(color or C.text))
         -- A price with copper leaves no room for the word.
-        if low and card.players:GetStringWidth() + card.price:GetStringWidth() > card:GetWidth() - 24 then
+        if low and card.players:GetStringWidth() + card.price:GetStringWidth() > card:GetWidth() - (card.sign.what and 44 or 24) then
             card.players:SetText(tostring(data.players))
         end
     end
@@ -1295,7 +1354,7 @@ function settings:CreateOffer(card)
         function input:Reset() self:SetText(Money(addon.db.summons.follow[key])) end
         return input
     end
-    self.auto = First(2, "Auto price", Dropdown(card, 84, AutoMenu))
+    self.auto = First(2, "Auto price", Dropdown(card, 100, AutoMenu))
     local after, lowest, highest
     self.raise, after = Last(2, "Raise after", Dropdown(card, SHORT, OnRaise))
     local least, most = Limit("least"), Limit("most")
@@ -1391,10 +1450,10 @@ function settings:Draw()
     self.afk:SetOn(addon.db.wuber.afkAlert)
     self.joined:SetOn(addon.db.summons.joinSound)
     self.pace:SetText(PaceText(Summons.Wuber:Pace()))
-    self.auto:SetText(ModeText())
+    self.auto:SetText(ModeText(Wuber:AutoPrice()))
     self.unknown:SetText(UNKNOWN[addon.db.summons.unknown == "lowest" and 2 or 1].text)
     self.raise:SetText(PaceText(Wuber:RaiseAfter()))
-    for _, part in ipairs(self.followed) do part:SetAlpha(addon.db.summons.follow.mode and 1 or 0.4) end
+    for _, part in ipairs(self.followed) do part:SetAlpha(Wuber:AutoPrice() and 1 or 0.4) end
     self.ignored:SetText(tostring(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
     self.post:SetText(wait > 0 and wait .. " s" or "Post")

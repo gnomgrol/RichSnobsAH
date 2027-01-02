@@ -126,7 +126,8 @@ local function Defaults()
                            -- more than you asked, group = what your group reads when you
                            -- summon somebody, while announce is on; joinSound = whether a
                            -- rider who joins is heard; own = your prices on
-                           -- single channels, see Summons.lua; follow.mode = "match" or "max":
+                           -- single channels, see Summons.lua; follow.mode = "undercut", "match"
+                           -- or "max", and follow.on[its word] = the same for one channel or "off":
                            -- these follow the other drivers by themselves, between least and
                            -- most, up after raise seconds, nil for 5 min, see Wuber.lua; unknown = "lowest": a rider of no known
                            -- channel hears the lowest of these, nil for the usual price;

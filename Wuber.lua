@@ -878,11 +878,12 @@ end
 -- was right all the time since.
 local FOLLOW_DOWN = 15   -- seconds a cheaper driver has to be there: more than a slip of theirs lasts
 local FOLLOW_UP = 300    -- seconds without one: more than a driver is busy for a moment
-Wuber.RAISES = { 60, 120, 180, 300, 600, 900 } -- what else you can have there
+Wuber.RAISES = { 5, 15, 30, 60, 120, 180, 300, 600, 900 } -- what else you can have there
+local LESS = 100         -- how far you go below the cheapest to undercut: 1s
 
 local aims = {}          -- [a channel's word] = { down, at, price }: what yours is about to be, and since when
 local aimsAt             -- the place they are for
-local atOnce = false     -- you changed something yourself: no waiting
+local atOnce = false     -- you changed something yourself, true or the channel's word: no waiting
 
 local function Auto() return addon.db.summons.follow end
 
@@ -891,19 +892,55 @@ function Wuber:RaiseAfter() return Auto().raise or FOLLOW_UP end
 
 function Wuber:SetRaiseAfter(seconds) Auto().raise = seconds end
 
--- "match" or "max" while they do.
-function Wuber:AutoPrice() return self.stand and Auto().mode or nil end
+-- How your price follows the others on a channel: "undercut", "match" or "max"; nil
+-- where you set it yourself.
+function Wuber:AutoOn(word)
+    local auto = Auto()
+    local mode = auto.on and auto.on[word] or auto.mode
+    return self.stand and mode ~= "off" and mode or nil
+end
+
+-- The same of all channels you're in, "mixed" when they differ.
+function Wuber:AutoPrice()
+    if not self.stand then return nil end
+    local all
+    for word in pairs(self.live or {}) do
+        local mode = self:AutoOn(word) or "off"
+        if all and all ~= mode then return "mixed" end
+        all = mode
+    end
+    all = all or Auto().mode
+    return all ~= "off" and all or nil
+end
 
 -- What to ask on a channel: your usual price without an open driver there. Second,
 -- whether there is one.
 local function AimOn(word)
-    local auto, low = Auto(), nil
+    local auto, mode, low = Auto(), Wuber:AutoOn(word), nil
     for _, row in ipairs(Wuber:DriversOn(word)) do
         if row.state == "open" and not row.hour then low = math.min(low or math.huge, Theirs(row, word)) end
     end
     if not low then return addon.db.summons.price, false end
-    local price = auto.mode == "max" and Wuber.MaxPrice(low) or low
+    local price = mode == "max" and Wuber.MaxPrice(low) or mode == "undercut" and low - LESS or low
     return math.max(auto.least, math.min(auto.most, price)), true
+end
+
+local function FollowOn(word, soon, open, now)
+    local Summons = addon.Summons
+    local have = Summons:PriceOn(word)
+    local want, others = AimOn(word)
+    local down, aim = others and want < have, aims[word]
+    if want == have then
+        aims[word] = nil
+        return
+    end
+    if not aim or aim.down ~= down then aim = { down = down, at = now, price = want } end
+    aim.price = (down or soon) and want or math.min(aim.price, want)
+    aims[word] = aim
+    if not soon and now - aim.at < (down and FOLLOW_DOWN or Wuber:RaiseAfter()) then return end
+    aims[word] = nil
+    Summons:SetPriceOn(word, aim.price)
+    if open then Summons:Note("Price " .. addon.PlainMoney(aim.price) .. " on", nil, word) end
 end
 
 local function Follow()
@@ -912,52 +949,54 @@ local function Follow()
     local open, place = Summons:IsOpen(), Summons:Place()
     aimsAt = aimsAt or addon.db.summons.own.place
     -- Riders forget your prices when you go to another place, and hear none while closed.
-    local soon = atOnce or not open or aimsAt ~= place
+    local all, one = atOnce == true or not open or aimsAt ~= place, atOnce
     if aimsAt ~= place then wipe(aims) end
     aimsAt, atOnce = place, false
     for word in pairs(Wuber.live) do
-        local have = Summons:PriceOn(word)
-        local want, others = AimOn(word)
-        local down, aim = others and want < have, aims[word]
-        if want == have then
-            aims[word] = nil
-        else
-            if not aim or aim.down ~= down then aim = { down = down, at = now, price = want } end
-            aim.price = (down or soon) and want or math.min(aim.price, want)
-            aims[word] = aim
-            if soon or now - aim.at >= (down and FOLLOW_DOWN or Wuber:RaiseAfter()) then
-                aims[word] = nil
-                Summons:SetPriceOn(word, aim.price)
-                if open then Summons:Note("Price " .. addon.PlainMoney(aim.price) .. " on", nil, word) end
-            end
-        end
+        if not Wuber:AutoOn(word) then aims[word] = nil else FollowOn(word, all or one == word, open, now) end
     end
 end
 
 -- What your price on a channel is about to be, and the seconds until then.
 function Wuber:AimOn(word)
-    local aim = self:AutoPrice() and aims[word]
+    local aim = self:AutoOn(word) and aims[word]
     if not aim then return nil end
     return aim.price, math.max(0, aim.at + (aim.down and FOLLOW_DOWN or self:RaiseAfter()) - GetTime())
 end
 
--- Whether a driver who asks this costs you no riders, as yours follows.
-local function Followed(price) return Wuber:AutoPrice() ~= nil and Auto().least <= ShareLimit(price) end
+-- Whether a cheaper driver costs you no riders: yours follows where they ask less.
+local function Followed(row)
+    if not Wuber:AutoPrice() or Auto().least > ShareLimit(row.price) then return false end
+    for _, word in ipairs(row.channels) do
+        if Wuber.live[word] and not Wuber:AutoOn(word) and Mine(word) > Theirs(row, word) then return false end
+    end
+    return true
+end
 
--- After a change of yours.
-function Wuber:FollowNow()
-    atOnce = true
+-- After a change of yours, on one channel or on all of them.
+function Wuber:FollowNow(word)
+    atOnce = word or true
     self:Update()
     atOnce = false
 end
 
--- mode: nil for off, which brings your usual price back everywhere.
-function Wuber:SetAutoPrice(mode)
-    Auto().mode = mode
-    wipe(aims)
-    if not mode then
-        for word in pairs(addon.db.summons.own.on or {}) do addon.Summons:SetPriceOn(word) end
+-- mode: as in AutoOn, nil for off. For one channel, which keeps its price when it is off,
+-- or for all of them: then your usual price comes back where yours followed.
+function Wuber:SetAutoPrice(mode, word)
+    local auto = Auto()
+    if word then
+        auto.on = auto.on or {}
+        auto.on[word] = (mode or "off") ~= (auto.mode or "off") and (mode or "off") or nil
+        aims[word] = nil
+        return self:FollowNow(word)
     end
+    if not mode then
+        for own in pairs(addon.db.summons.own.on or {}) do
+            if self:AutoOn(own) then addon.Summons:SetPriceOn(own) end
+        end
+    end
+    auto.mode, auto.on = mode, nil
+    wipe(aims)
     self:FollowNow()
 end
 
@@ -1009,7 +1048,7 @@ local function CheckUndercut()
     local yours = mine.price .. "~" .. (addon.Summons.priced or 0)
     if toldFor ~= yours then told, toldFor = nil, yours end
     for _, row in ipairs(Wuber.rows) do
-        if not row.mine and STATE_ORDER[row.state] and not row.hour and row.price < Wuber.Against(row) and not Followed(row.price)
+        if not row.mine and STATE_ORDER[row.state] and not row.hour and row.price < Wuber.Against(row) and not Followed(row)
             and (not low or row.price < low.price) then
             low = row
         end
