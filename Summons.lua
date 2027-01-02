@@ -478,6 +478,24 @@ function Summons:PriceFor(key, word)
     return price or Settings().price
 end
 
+-- What you answer a rider who asks. One of an unknown channel hears your usual price,
+-- or the lowest of all channels if you want that: more riders, for less.
+function Summons:PriceTold(key)
+    local Wuber, lowest = addon.Wuber, nil
+    if Settings().unknown ~= "lowest" or Wuber:ChannelsOfRider(key)[1] then return self:PriceFor(key) end
+    for word in pairs(Wuber.live or {}) do
+        local price = self:PriceOn(word)
+        lowest = math.min(lowest or price, price)
+    end
+    return lowest or Settings().price
+end
+
+-- which: "lowest", or nil for your usual price.
+function Summons:SetUnknown(which)
+    Settings().unknown = which
+    Changed()
+end
+
 -- nil for the place you're at.
 function Summons:SetPlace(place)
     Settings().place = place

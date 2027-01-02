@@ -85,6 +85,44 @@ end
 
 local here = Page("Here", true)
 
+-- What a driver asks; for you that of all channels you're in.
+function Summons.PriceText(data)
+    if not data.asks then return Money(data.price) end
+    return data.asks == data.most and Money(data.asks) or Money(data.asks) .. " - " .. Money(data.most)
+end
+
+-- Whether your prices follow the others by themselves, and which way.
+local MODES = { { text = "Off" }, { text = "Match", mode = "match" }, { text = "Max", mode = "max" } }
+
+local function ModeText()
+    for _, way in ipairs(MODES) do
+        if way.mode == addon.db.summons.follow.mode then return way.text end
+    end
+end
+
+local function AutoMenu(owner)
+    local items = { { text = "Auto price" } }
+    for _, way in ipairs(MODES) do
+        items[#items + 1] = { text = way.text, on = way.mode == addon.db.summons.follow.mode, click = function()
+            Wuber:SetAutoPrice(way.mode)
+            Summons.Draw()
+        end }
+    end
+    Flat.Menu(owner, items)
+end
+
+-- Your price on every channel, and the next one where it is about to change.
+local function AutoTip(tip)
+    tip:Title(Wuber:AutoPrice() == "max" and "Highest shared price" or "Cheapest other price")
+    for _, channel in ipairs(Wuber:Channels()) do
+        if Wuber.live[channel.word] then
+            local price, left = Wuber:AimOn(channel.word)
+            tip:Row(channel.word, Money((Summons:PriceOn(channel.word)))
+                .. (price and Flat.Paint((", then %s in %s"):format(Money(price), Clock(left)), C.soft) or ""))
+        end
+    end
+end
+
 local function DriverTip(tip, row)
     local data = row.data
     tip:Title(data.name)
@@ -111,10 +149,11 @@ local function DriverMenu(row)
     if data.mine then return end
     local mine, why = Wuber.mine, Wuber:AskBlock(data)
     local price = mine and Wuber.Against(data)
-    local differs = mine ~= nil and price ~= data.price
+    local differs, auto = mine ~= nil and price ~= data.price, Wuber:AutoPrice()
     Flat.Menu(row, {
-        { text = differs and ("%s to %s"):format(data.price < price and "Lower" or "Raise", Money(data.price)) or "Same price",
-            off = not differs, click = function() Wuber:Match(data.price, data) end },
+        { text = differs and ("%s to %s"):format(data.price < price and "Lower" or "Raise", Money(data.price))
+            .. (auto and " · Requires auto price off" or "") or "Same price",
+            off = not differs or auto ~= nil, click = function() Wuber:Match(data.price, data) end },
         { text = why and "Ask to go up: " .. why or "Ask to go up", off = why ~= nil,
             click = function() Wuber:AskUp(data.key) end },
         { text = "Whisper", click = function() Summons.Tell(data.address) end },
@@ -124,6 +163,7 @@ Summons.DriverMenu = DriverMenu
 
 -- Sets your price, after a menu when your channels call for different ones.
 local function PickPrice(button)
+    if Wuber:AutoPrice() then return AutoMenu(button) end
     Wuber:Update() -- theirs may have changed a moment ago
     local all, on = Wuber:PricesTo(button.least)
     if not all or not Wuber.mine then return end
@@ -147,7 +187,7 @@ local function PickPrice(button)
 end
 
 -- Two buttons that set your price: to the cheapest other driver's, and to the highest
--- that still shares riders with them.
+-- that still shares riders with them. While it follows them by itself, one that says so.
 function Summons.PriceButtons(parent, width, height, kind)
     local match = Flat.Button(parent, "", width, height, kind, PickPrice)
     local share = Flat.Button(parent, "", width, height, kind, PickPrice)
@@ -157,7 +197,9 @@ function Summons.PriceButtons(parent, width, height, kind)
         button.more:SetPoint("RIGHT", -7, 0)
     end
     share:SetPoint("RIGHT", match, "LEFT", -6, 0)
-    Flat.Hover(match, function(tip) tip:Title("Cheapest other price") end)
+    Flat.Hover(match, function(tip)
+        if Wuber:AutoPrice() then AutoTip(tip) else tip:Title("Cheapest other price") end
+    end)
     Flat.Hover(share, function(tip) tip:Title("Highest shared price") end)
     local function Set(button, word)
         local mine = Wuber.mine
@@ -173,8 +215,19 @@ function Summons.PriceButtons(parent, width, height, kind)
         button:SetEnabled(several ~= nil or (own or price ~= mine.price) and price >= Summons.LOWEST)
     end
     return match, function()
-        Set(match, "Match")
-        Set(share, "Max")
+        local auto = Wuber:AutoPrice()
+        if not auto then
+            Set(match, "Match")
+            Set(share, "Max")
+            return
+        end
+        share:Hide()
+        match:Show()
+        match:SetText("Auto " .. ModeText():lower())
+        match.more:Show()
+        match.label:SetPoint("RIGHT", -18, 0)
+        match:Fit(width, 12)
+        match:SetEnabled(true)
     end, share
 end
 
@@ -203,8 +256,8 @@ local function DrawHere(row, data)
     row.channel:SetTextColor(unpack(open and C.soft or C.dim))
     row.rate:SetText(Rate(data.perHour))
     row.rate:SetTextColor(unpack(data.perHour and open and C.text or C.dim))
-    row.price:SetText(Money(data.price))
-    row.price:SetTextColor(unpack(data.shares and C.good or open and C.text or C.dim))
+    row.price:SetText(Summons.PriceText(data))
+    row.price:SetTextColor(unpack((data.shares or data.even) and C.good or open and C.text or C.dim))
 end
 
 local function StandingsTip(tip)
@@ -531,6 +584,7 @@ end
 local function ChannelMenu(card)
     local data = card.data
     if not Wuber.stand or not JOINED[data.state] then return end
+    if Wuber:AutoPrice() then return AutoMenu(card) end
     Wuber:Update()
     local word, items = data.word, {}
     local low, usual = Wuber:PriceOn(word), addon.db.summons.price
@@ -1057,6 +1111,7 @@ local LONGEST = 200            -- letters of a text of yours
 local CONTROL, BETWEEN = 28, 6 -- the height of a field or button, and the gap to the next row
 local INSET = 12               -- from a group's edge to what is in it
 local LABELS = 150             -- the column of names before the fields
+local OFFER_LABELS = 113       -- the same in the card of your offer
 
 local function OnPostChannel(self)
     local items = { { text = "Post in" } }
@@ -1070,6 +1125,18 @@ local function OnPostChannel(self)
 end
 
 local function PaceText(seconds) return seconds < 60 and seconds .. " s" or seconds / 60 .. " min" end
+
+-- What riders of an unknown channel are told.
+local UNKNOWN = { { text = "Usual price" }, { text = "Cheapest channel", which = "lowest" } }
+
+local function OnUnknown(self)
+    local items = {}
+    for _, way in ipairs(UNKNOWN) do
+        items[#items + 1] = { text = way.text, on = way.which == addon.db.summons.unknown,
+            click = function() Summons:SetUnknown(way.which) end }
+    end
+    Flat.Menu(self, items)
+end
 
 local function OnPace(self)
     local items = {}
@@ -1189,13 +1256,40 @@ function settings:CreateOffer(card)
         local blocked = Summons.Wuber:SetName(text)
         self.blocked:SetText(blocked and "Blocked: " .. blocked or "")
     end, false, 24)
-    self.title:SetPoint("LEFT", name, "RIGHT", 10, 0)
+    self.title:SetPoint("LEFT", card, "TOPLEFT", INSET + OFFER_LABELS, -INSET - CONTROL / 2)
     self.title:SetPoint("RIGHT", served, "LEFT", -20, 0)
     self.title.hint:SetText(Summons.NameOf("player") or "")
     self.title:HookScript("OnEditFocusGained", function() self.blocked:SetText("") end)
     function self.title:Reset() self:SetText(Summons.Wuber:Name()) end
     self.inputs[#self.inputs + 1] = self.title
     self.inputs[#self.inputs + 1] = self.served
+end
+
+-- Prices that follow the other drivers, and below it what riders of an unknown channel
+-- are told: the second and the third row of your offer.
+function settings:CreateAuto(card)
+    local row = -INSET - CONTROL - BETWEEN
+    self.auto = Flat.Button(card, "", 84, CONTROL, "soft", AutoMenu)
+    self.auto:SetPoint("LEFT", self.title, "LEFT", 0, -CONTROL - BETWEEN)
+    Flat.Icon(self.auto, "down", 12):SetPoint("RIGHT", -8, 0)
+    Label(card, "Auto price"):SetPoint("LEFT", card, "TOPLEFT", INSET, row - CONTROL / 2)
+    self.range = {}
+    for key, over in pairs({ least = self.served, most = self.pace }) do
+        local input = Flat.Input(card, over:GetWidth(), CONTROL, function(text)
+            local price = Summons.ReadPrice(text)
+            if price then Wuber:SetAutoRange(key == "least" and price or nil, key == "most" and price or nil) end
+        end, false, 8)
+        input:SetPoint("TOPLEFT", over, "BOTTOMLEFT", 0, -BETWEEN)
+        function input:Reset() self:SetText(Money(addon.db.summons.follow[key])) end
+        local label = Label(card, key == "least" and "Lowest" or "Highest")
+        label:SetPoint("RIGHT", input, "LEFT", -10, 0)
+        self.range[#self.range + 1], self.range[#self.range + 2] = input, label
+        self.inputs[#self.inputs + 1] = input
+    end
+    self.unknown = Flat.Button(card, "", 160, CONTROL, "soft", OnUnknown)
+    self.unknown:SetPoint("TOPLEFT", self.auto, "BOTTOMLEFT", 0, -BETWEEN)
+    Flat.Icon(self.unknown, "down", 12):SetPoint("RIGHT", -8, 0)
+    Label(card, "Unknown channel"):SetPoint("LEFT", card, "TOPLEFT", INSET, 2 * row + INSET - CONTROL / 2)
 end
 
 function settings:CreateAlerts(card)
@@ -1254,17 +1348,19 @@ end
 function settings:Create(frame)
     self.inputs = {}
     self:CreatePost(Group(frame, "Chat post", 0, 0, WIDTH, 1))
-    self:CreateMessages(Group(frame, "Messages", 0, 90, WIDTH, #MESSAGES))
-    self:CreateOffer(Group(frame, "Offer", 0, 282, WIDTH, 1))
-    self:CreateAlerts(Group(frame, "Alerts", 0, 372, 452, 1))
-    self:CreateHotkey(Group(frame, "Hotkey", 0, 462, 228, 1))
-    local ignored = Group(frame, "Ignored", 464, 372, WIDTH - 464, 1)
+    self:CreateMessages(Group(frame, "Messages", 0, 86, WIDTH, #MESSAGES))
+    local offer = Group(frame, "Offer", 0, 274, WIDTH, 3)
+    self:CreateOffer(offer)
+    self:CreateAuto(offer)
+    self:CreateAlerts(Group(frame, "Alerts", 0, 428, 452, 1))
+    self:CreateHotkey(Group(frame, "Hotkey", 0, 514, 228, 1))
+    local ignored = Group(frame, "Ignored", 464, 428, WIDTH - 464, 1)
     self.ignored = Flat.Button(ignored, "", WIDTH - 464 - 2 * INSET, CONTROL, "soft", function(button) OnIgnored(button) end)
     self.ignored:SetPoint("LEFT", INSET, 0)
     Flat.Icon(self.ignored, "down", 12):SetPoint("RIGHT", -8, 0)
     -- Your class never changes, so others don't even get the group.
     if select(2, UnitClass("player")) == "WARLOCK" then
-        self:CreateShards(Group(frame, "Soul Shards", 240, 462, WIDTH - 240, 1))
+        self:CreateShards(Group(frame, "Soul Shards", 240, 514, WIDTH - 240, 1))
     end
 end
 
@@ -1279,6 +1375,9 @@ function settings:Draw()
     self.afk:SetOn(addon.db.wuber.afkAlert)
     self.joined:SetOn(addon.db.summons.joinSound)
     self.pace:SetText(PaceText(Summons.Wuber:Pace()))
+    self.auto:SetText(ModeText())
+    self.unknown:SetText(UNKNOWN[addon.db.summons.unknown == "lowest" and 2 or 1].text)
+    for _, part in ipairs(self.range) do part:SetAlpha(addon.db.summons.follow.mode and 1 or 0.4) end
     self.ignored:SetText(tostring(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
     self.post:SetText(wait > 0 and wait .. " s" or "Post")

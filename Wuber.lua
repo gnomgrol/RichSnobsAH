@@ -868,13 +868,127 @@ function Wuber:PricesTo(least)
     return all, differs and on or nil
 end
 
+--------------------------------------------------------------------------------
+-- Prices that follow the other drivers by themselves
+--------------------------------------------------------------------------------
+
+-- Riders rank you at the highest price they heard from you in the last 10 minutes. So
+-- a raise you have to take back costs you riders for that long, while a cheaper driver
+-- costs you some at once: yours goes down soon and up late, to the highest price that
+-- was right all the time since.
+local FOLLOW_DOWN = 15   -- seconds a cheaper driver has to be there: more than a slip of theirs lasts
+local FOLLOW_UP = 300    -- seconds without one: more than a driver is busy for a moment
+
+local aims = {}          -- [a channel's word] = { down, at, price }: what yours is about to be, and since when
+local aimsAt             -- the place they are for
+local atOnce = false     -- you changed something yourself: no waiting
+
+local function Auto() return addon.db.summons.follow end
+
+-- "match" or "max" while they do.
+function Wuber:AutoPrice() return self.stand and Auto().mode or nil end
+
+-- What to ask on a channel: your usual price without an open driver there. Second,
+-- whether there is one.
+local function AimOn(word)
+    local auto, low = Auto(), nil
+    for _, row in ipairs(Wuber:DriversOn(word)) do
+        if row.state == "open" and not row.hour then low = math.min(low or math.huge, Theirs(row, word)) end
+    end
+    if not low then return addon.db.summons.price, false end
+    local price = auto.mode == "max" and Wuber.MaxPrice(low) or low
+    return math.max(auto.least, math.min(auto.most, price)), true
+end
+
+local function Follow()
+    if not Wuber:AutoPrice() then return end
+    local Summons, now = addon.Summons, GetTime()
+    local open, place = Summons:IsOpen(), Summons:Place()
+    aimsAt = aimsAt or addon.db.summons.own.place
+    -- Riders forget your prices when you go to another place, and hear none while closed.
+    local soon = atOnce or not open or aimsAt ~= place
+    if aimsAt ~= place then wipe(aims) end
+    aimsAt, atOnce = place, false
+    for word in pairs(Wuber.live) do
+        local have = Summons:PriceOn(word)
+        local want, others = AimOn(word)
+        local down, aim = others and want < have, aims[word]
+        if want == have then
+            aims[word] = nil
+        else
+            if not aim or aim.down ~= down then aim = { down = down, at = now, price = want } end
+            aim.price = (down or soon) and want or math.min(aim.price, want)
+            aims[word] = aim
+            if soon or now - aim.at >= (down and FOLLOW_DOWN or FOLLOW_UP) then
+                aims[word] = nil
+                Summons:SetPriceOn(word, aim.price)
+                if open then Summons:Note("Price " .. addon.PlainMoney(aim.price) .. " on", nil, word) end
+            end
+        end
+    end
+end
+
+-- What your price on a channel is about to be, and the seconds until then.
+function Wuber:AimOn(word)
+    local aim = self:AutoPrice() and aims[word]
+    if not aim then return nil end
+    return aim.price, math.max(0, aim.at + (aim.down and FOLLOW_DOWN or FOLLOW_UP) - GetTime())
+end
+
+-- Whether a driver who asks this costs you no riders, as yours follows.
+local function Followed(price) return Wuber:AutoPrice() ~= nil and Auto().least <= ShareLimit(price) end
+
+-- After a change of yours.
+function Wuber:FollowNow()
+    atOnce = true
+    self:Update()
+    atOnce = false
+end
+
+-- mode: nil for off, which brings your usual price back everywhere.
+function Wuber:SetAutoPrice(mode)
+    Auto().mode = mode
+    wipe(aims)
+    if not mode then
+        for word in pairs(addon.db.summons.own.on or {}) do addon.Summons:SetPriceOn(word) end
+    end
+    self:FollowNow()
+end
+
+-- The lowest and the highest price they go to; nil leaves one as it is.
+function Wuber:SetAutoRange(least, most)
+    local auto = Auto()
+    if least then
+        auto.least = math.max(addon.Summons.LOWEST, least)
+        auto.most = math.max(auto.most, auto.least)
+    end
+    if most then
+        auto.most = math.max(addon.Summons.LOWEST, most)
+        auto.least = math.min(auto.least, auto.most)
+    end
+    self:FollowNow()
+end
+
+-- What you ask on the channels you're in: the lowest, the highest and whether it shares
+-- riders on all of them; nil without a channel.
+local function Asked()
+    local low, high
+    for word in pairs(Wuber.live) do
+        local price = Mine(word)
+        low, high = math.min(low or price, price), math.max(high or price, price)
+    end
+    local on, of = Wuber:SharedOn()
+    return low, high, of > 0 and on == of
+end
+
 -- The order riders get drivers in. Those in WUBER HOUR go before the price is
 -- looked at.
 local function Before(a, b)
     local stateA, stateB = STATE_ORDER[a.state] or 3, STATE_ORDER[b.state] or 3
     if stateA ~= stateB then return stateA < stateB end
     if a.hour ~= b.hour then return a.hour end
-    if a.price ~= b.price then return a.price < b.price end
+    local priceA, priceB = a.asks or a.price, b.asks or b.price
+    if priceA ~= priceB then return priceA < priceB end
     return a.name < b.name
 end
 
@@ -889,7 +1003,7 @@ local function CheckUndercut()
     local yours = mine.price .. "~" .. (addon.Summons.priced or 0)
     if toldFor ~= yours then told, toldFor = nil, yours end
     for _, row in ipairs(Wuber.rows) do
-        if not row.mine and STATE_ORDER[row.state] and not row.hour and row.price < Wuber.Against(row)
+        if not row.mine and STATE_ORDER[row.state] and not row.hour and row.price < Wuber.Against(row) and not Followed(row.price)
             and (not low or row.price < low.price) then
             low = row
         end
@@ -992,6 +1106,11 @@ function Wuber:Update()
     end
     self.rows, self.place, self.mine, self.lowest = rows, place, mine, lowest
     self.limit, self.sharing, self.ahead = limit, sharing, ahead
+    Follow()
+    if mine and self.stand then
+        mine.asks, mine.most, mine.even = Asked()
+        table.sort(rows, Before)
+    end
     -- What you can ask and still share riders with all of them.
     self.share = theirs and Wuber.MaxPrice(theirs) or nil
     self.waiting, self.elsewhere = waiting, elsewhere

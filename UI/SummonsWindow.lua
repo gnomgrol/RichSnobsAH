@@ -187,7 +187,9 @@ local function OnPrice(text)
         Summons:Note("Lowest price: " .. Money(Summons.LOWEST), "bad")
         price = Summons.LOWEST
     end
-    if price then Summons:SetPrice(price) end
+    if not price then return end
+    Summons:SetPrice(price)
+    if addon.Wuber:AutoPrice() then addon.Wuber:FollowNow() end
 end
 
 local function LiveTip(tip)
@@ -553,8 +555,8 @@ local function DrawDriver(row, data)
     local color = data.mine and C.accent or data.state == "open" and C.text or C.dim
     row.name:SetText(data.name)
     row.name:SetTextColor(unpack(color))
-    row.price:SetText(Money(data.price))
-    row.price:SetTextColor(unpack(data.shares and C.good or color))
+    row.price:SetText(Summons.PriceText(data))
+    row.price:SetTextColor(unpack((data.shares or data.even) and C.good or color))
     row.rate:SetPoint("RIGHT", -8 - math.max(PRICE_WIDTH, math.ceil(row.price:GetStringWidth()) + 10), 0)
     row.rate:SetText(data.perHour and addon.Wuber.Rate(data.perHour) .. "/h" or "")
     row.rate:SetTextColor(unpack(data.perHour and data.perHour > 0 and data.state == "open" and C.soft or C.dim))

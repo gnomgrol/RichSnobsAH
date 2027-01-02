@@ -712,12 +712,12 @@ function net:Wishes()
 end
 
 -- What a rider has to know of you to ask for the right thing.
-local function Stands(key) return Summons:IsOpen() and Summons:Place() .. "~" .. Summons:PriceFor(key) or "closed" end
+local function Stands(key) return Summons:IsOpen() and Summons:Place() .. "~" .. Summons:PriceTold(key) or "closed" end
 
 -- D, or X while you don't sell.
 local function TellRider(key, rider, now)
     local text, what
-    if Summons:IsOpen() then text, what = Offer(Summons:PriceFor(key)) end
+    if Summons:IsOpen() then text, what = Offer(Summons:PriceTold(key)) end
     rider.at, rider.what, rider.stands = now, what, Stands(key)
     Send(text or STOPPED, "WHISPER", rider.address, "D:" .. key, ANSWERS)
 end
@@ -726,7 +726,7 @@ local function Answer(address)
     local key, now = Key(address), GetTime()
     if not key or not Summons:IsOpen() or Summons:IsIgnored(key) then return end
     local last = answered[key]
-    if last and last.what == select(2, Offer(Summons:PriceFor(key))) and now - last.at < ASKED_AGAIN then
+    if last and last.what == select(2, Offer(Summons:PriceTold(key))) and now - last.at < ASKED_AGAIN then
         last.asked = now
         return
     end
