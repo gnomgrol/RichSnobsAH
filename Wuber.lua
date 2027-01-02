@@ -518,12 +518,13 @@ end
 -- and price of then.
 local function Count(key, count, state, dest, price)
     local now, place, driver = time(), PlaceKey(dest), traffic.drivers[key]
-    if driver and not driver.closed and now - driver.at <= SILENCE then
+    if driver and now - driver.at <= SILENCE then
         -- The copy of an older message, late on another channel.
-        if count < driver.count then return end
-        local rides, seconds = count - driver.count, now - driver.at
+        if count < driver.count and not driver.closed then return end
+        local rides, seconds = math.max(0, count - driver.count), now - driver.at
         if rides <= AT_ONCE + seconds / LANDING then
-            if driver.state ~= "open" and driver.state ~= "busy" then seconds = 0 end
+            -- Whoever closes or pauses still brings those who wait.
+            if driver.closed or driver.state ~= "open" and driver.state ~= "busy" then seconds = 0 end
             local gold, mine = rides * driver.price, key == Me() and rides or 0
             Add(driver.slots, rides, seconds, gold, mine)
             local at = traffic.places[driver.place]
@@ -1138,10 +1139,14 @@ function Wuber:Update()
     end
 
     if traffic then CountOwn() end
+    local listened = traffic and Listened()
     for _, row in ipairs(rows) do
         local key = row.key or me
         row.rides, row.seconds = RidesOf(key)
-        row.perHour = PerHour(row.rides, row.seconds)
+        -- By the same time for everyone: by their own, whoever was only there for
+        -- their best minutes looks far better than one who stayed.
+        local known = row.rides and (row.rides > 0 or row.seconds >= ENOUGH)
+        row.perHour = known and PerHour(row.rides, listened) or nil
         row.channels = self.ChannelsOf and self:ChannelsOf(key) or {}
     end
 
