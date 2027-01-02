@@ -23,6 +23,7 @@ local BIG_TOP, BIG_HEIGHT = 48, 44
 local OFFER_TOP, OFFER_HEIGHT = BIG_TOP + BIG_HEIGHT + 10, 78
 local RIDERS_TOP = OFFER_TOP + OFFER_HEIGHT + 14
 local RIDER_HEIGHT, RIDER_ROWS = 32, 4
+local NAME_WIDTH = 138       -- of a rider
 local CHANNELS_TOP = RIDERS_TOP + 24 + RIDER_HEIGHT * RIDER_ROWS + 12
 local CHIP_WIDTH, CHIP_HEIGHT, CHIP_GAP, CHIP_COLUMNS = 46, 35, 4.8, 6 -- the channels
 local DRIVERS_TOP = CHANNELS_TOP + 20 + 2 * CHIP_HEIGHT + CHIP_GAP + 14
@@ -340,10 +341,21 @@ end
 
 local function ChannelsOf(ride) return addon.Wuber.ChannelsOfRider and addon.Wuber:ChannelsOfRider(ride.key) or {} end
 
+-- Their earlier rides: how many, and when the last one was.
+local function Past(data)
+    return Summons.Income:Past(data.name, data.ride and data.ride.state == "paid")
+end
+
 local function RiderTip(tip, row)
     local ride = row.data.ride
+    local past, last = Past(row.data)
+    if not ride and past == 0 then return end
+    tip:Title(row.data.name)
+    if past > 0 then
+        tip:Row("Earlier rides", tostring(past))
+        tip:Row("Last ride", addon.Age(time() - last) .. " ago")
+    end
     if not ride then return end
-    tip:Title(ride.name)
     if ride.said then tip:Line('"' .. ride.said .. '"') end
     if ride.fails > 0 then tip:Row("Failed summons", tostring(ride.fails)) end
     tip:Row(ride.over and ride.note or STATES[ride.state], addon.Age(GetTime() - ride.at), C.soft)
@@ -354,7 +366,7 @@ end
 local function MakeRider(row)
     row.name = Flat.Text(row, 12, nil, "LEFT", true)
     row.name:SetPoint("LEFT", 8, 0)
-    row.name:SetPoint("RIGHT", row, "LEFT", 146, 0)
+    row.past = Flat.Text(row, 10, C.soft)
     row.price = Flat.Text(row, 12, nil, "RIGHT")
     row.price:SetPoint("RIGHT", -8, 0)
     row.state = Flat.Text(row, 11)
@@ -389,6 +401,12 @@ local function DrawRider(row, data)
     local ride, color = data.ride, data.class and RAID_CLASS_COLORS[data.class]
     row.name:SetText(data.name)
     if color then row.name:SetTextColor(color.r, color.g, color.b) else row.name:SetTextColor(unpack(C.text)) end
+    -- A small number behind the name of those who were here before.
+    local past = Past(data)
+    row.past:SetText(past > 0 and tostring(past) or "")
+    local room = NAME_WIDTH - (past > 0 and row.past:GetStringWidth() + 5 or 0)
+    row.name:SetPoint("RIGHT", row, "LEFT", 8 + room, 0)
+    row.past:SetPoint("LEFT", 13 + math.min(room, row.name:GetUnboundedStringWidth()), 0)
     local asks = not ride or ride.state == "asks"
     row.go:SetShown(asks)
     row.go:SetText(ride and "Invite" or "Summon")

@@ -16,6 +16,7 @@ Summons.Income = Income
 
 local rides                  -- the log read, the oldest first: { at, paid, price, place, name }
 local version = 0            -- another number whenever something was added
+local riders                 -- [their key] = when each of their rides was paid, the oldest first; asOf = its version
 
 local function Settings() return addon.db.summons end
 
@@ -38,6 +39,23 @@ end
 function Income:Rides()
     Load()
     return rides, version
+end
+
+-- How often a rider has paid, by any name of theirs, and when last. paid: the last
+-- of these is the ride they are on and doesn't count.
+function Income:Past(name, paid)
+    Load()
+    if not riders or riders.asOf ~= version then
+        riders = { asOf = version, by = {} }
+        for _, ride in ipairs(rides) do
+            local key = Summons.Key(ride.name) or ""
+            riders.by[key] = riders.by[key] or {}
+            table.insert(riders.by[key], ride.at)
+        end
+    end
+    local times = riders.by[Summons.Key(name)] or {}
+    local count = #times - (paid and 1 or 0)
+    return math.max(0, count), times[count]
 end
 
 local function Add(ride)
