@@ -426,6 +426,7 @@ function Flat.Input(parent, width, height, onEnter, live, letters)
         self.dropped = nil
         self:HighlightText(0, 0)
         if self.Reset then self:Reset() end
+        self:SetCursorPosition(0) -- or the start of a long text stays out of sight
     end)
     box:SetScript("OnTextChanged", function(self)
         self.hint:SetShown(self:GetText() == "")

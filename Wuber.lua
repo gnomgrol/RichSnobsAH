@@ -878,12 +878,18 @@ end
 -- was right all the time since.
 local FOLLOW_DOWN = 15   -- seconds a cheaper driver has to be there: more than a slip of theirs lasts
 local FOLLOW_UP = 300    -- seconds without one: more than a driver is busy for a moment
+Wuber.RAISES = { 60, 120, 180, 300, 600, 900 } -- what else you can have there
 
 local aims = {}          -- [a channel's word] = { down, at, price }: what yours is about to be, and since when
 local aimsAt             -- the place they are for
 local atOnce = false     -- you changed something yourself: no waiting
 
 local function Auto() return addon.db.summons.follow end
+
+-- The seconds your price waits before it goes up.
+function Wuber:RaiseAfter() return Auto().raise or FOLLOW_UP end
+
+function Wuber:SetRaiseAfter(seconds) Auto().raise = seconds end
 
 -- "match" or "max" while they do.
 function Wuber:AutoPrice() return self.stand and Auto().mode or nil end
@@ -919,7 +925,7 @@ local function Follow()
             if not aim or aim.down ~= down then aim = { down = down, at = now, price = want } end
             aim.price = (down or soon) and want or math.min(aim.price, want)
             aims[word] = aim
-            if soon or now - aim.at >= (down and FOLLOW_DOWN or FOLLOW_UP) then
+            if soon or now - aim.at >= (down and FOLLOW_DOWN or Wuber:RaiseAfter()) then
                 aims[word] = nil
                 Summons:SetPriceOn(word, aim.price)
                 if open then Summons:Note("Price " .. addon.PlainMoney(aim.price) .. " on", nil, word) end
@@ -932,7 +938,7 @@ end
 function Wuber:AimOn(word)
     local aim = self:AutoPrice() and aims[word]
     if not aim then return nil end
-    return aim.price, math.max(0, aim.at + (aim.down and FOLLOW_DOWN or FOLLOW_UP) - GetTime())
+    return aim.price, math.max(0, aim.at + (aim.down and FOLLOW_DOWN or self:RaiseAfter()) - GetTime())
 end
 
 -- Whether a driver who asks this costs you no riders, as yours follows.

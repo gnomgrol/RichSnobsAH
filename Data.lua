@@ -128,7 +128,7 @@ local function Defaults()
                            -- rider who joins is heard; own = your prices on
                            -- single channels, see Summons.lua; follow.mode = "match" or "max":
                            -- these follow the other drivers by themselves, between least and
-                           -- most, see Wuber.lua; unknown = "lowest": a rider of no known
+                           -- most, up after raise seconds, nil for 5 min, see Wuber.lua; unknown = "lowest": a rider of no known
                            -- channel hears the lowest of these, nil for the usual price;
                            -- also: place = where you summon to, nil for where you stand; post =
                            -- the chat channel you post in; key = the hotkey that clicks the

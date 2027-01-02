@@ -1109,9 +1109,9 @@ local MESSAGES = { { "greet", "Whisper on cast" }, { "group", "Group chat on cas
     { "thanks", "Whisper after payment" }, { "tip", "Whisper after tip" } }
 local LONGEST = 200            -- letters of a text of yours
 local CONTROL, BETWEEN = 28, 6 -- the height of a field or button, and the gap to the next row
-local INSET = 12               -- from a group's edge to what is in it
-local LABELS = 150             -- the column of names before the fields
-local OFFER_LABELS = 113       -- the same in the card of your offer
+local INSET = 10               -- from a group's edge to what is in it
+local LABELS = 160             -- the column of names before the fields
+local SHORT = 78               -- a field or dropdown at the right end, wide enough for "12g 50s"
 
 local function OnPostChannel(self)
     local items = { { text = "Post in" } }
@@ -1138,15 +1138,25 @@ local function OnUnknown(self)
     Flat.Menu(self, items)
 end
 
-local function OnPace(self)
+-- A menu of times, with a check at the one that is set.
+local function PickTime(button, times, now, Set)
     local items = {}
-    for _, seconds in ipairs(Summons.Wuber.PACES) do
-        items[#items + 1] = { text = PaceText(seconds), on = Summons.Wuber:Pace() == seconds, click = function()
-            Summons.Wuber:SetPace(seconds)
+    for _, seconds in ipairs(times) do
+        items[#items + 1] = { text = PaceText(seconds), on = seconds == now, click = function()
+            Set(seconds)
             Summons.Draw()
         end }
     end
-    Flat.Menu(self, items)
+    Flat.Menu(button, items)
+end
+
+local function OnPace(self)
+    local net = Summons.Wuber
+    PickTime(self, net.PACES, net:Pace(), function(seconds) net:SetPace(seconds) end)
+end
+
+local function OnRaise(self)
+    PickTime(self, Wuber.RAISES, Wuber:RaiseAfter(), function(seconds) Wuber:SetRaiseAfter(seconds) end)
 end
 
 -- Whom you ignore, the latest first, some at a time.
@@ -1191,6 +1201,16 @@ local function Label(card, text)
     return label
 end
 
+-- A button that opens a menu; what is picked stands at the left, as in a field.
+local function Dropdown(card, width, OnClick)
+    local button = Flat.Button(card, "", width, CONTROL, "soft", OnClick)
+    button.label:SetJustifyH("LEFT")
+    button.label:SetPoint("LEFT", 10, 0)
+    button.label:SetPoint("RIGHT", -22, 0)
+    Flat.Icon(button, "down", 12):SetPoint("RIGHT", -8, 0)
+    return button
+end
+
 -- A field for one of your texts.
 function settings:TextField(card, key, width)
     local input = Flat.Input(card, width, CONTROL, function(text) addon.db.summons.texts[key] = text end, false, LONGEST)
@@ -1208,9 +1228,8 @@ function settings:CreatePost(card)
     end)
     self.post:SetPoint("TOPRIGHT", -INSET, -INSET)
     Flat.Hover(self.post, function(tip) tip:Line(Summons:Fill(addon.db.summons.texts.advert), C.text) end)
-    self.channel = Flat.Button(card, "", 140, CONTROL, "soft", OnPostChannel)
+    self.channel = Dropdown(card, 140, OnPostChannel)
     self.channel:SetPoint("RIGHT", self.post, "LEFT", -BETWEEN, 0)
-    Flat.Icon(self.channel, "down", 12):SetPoint("RIGHT", -8, 0)
     self:TextField(card, "advert", WIDTH - 2 * INSET - 64 - 140 - 2 * BETWEEN):SetPoint("TOPLEFT", INSET, -INSET)
 end
 
@@ -1233,63 +1252,60 @@ function settings:CreateMessages(card)
     end
 end
 
--- What riders and other drivers get to see of you.
+-- What riders and other drivers get to see of you, with the prices that follow the
+-- others in the two rows in the middle.
 function settings:CreateOffer(card)
     self.blocked = card.note
     self.blocked:SetTextColor(unpack(C.warn))
-    self.pace = Flat.Button(card, "", 84, CONTROL, "soft", OnPace)
-    self.pace:SetPoint("TOPRIGHT", -INSET, -INSET)
-    Flat.Icon(self.pace, "down", 12):SetPoint("RIGHT", -8, 0)
-    local every = Label(card, "Send every")
-    every:SetPoint("RIGHT", self.pace, "LEFT", -10, 0)
-    self.served = Flat.Input(card, 60, CONTROL, function(text)
+    local function Top(row) return -INSET - (row - 1) * (CONTROL + BETWEEN) end
+    -- The first thing of a row, and what stands at its right end.
+    local function First(row, text, control)
+        control:SetPoint("TOPLEFT", INSET + LABELS, Top(row))
+        local label = Label(card, text)
+        label:SetPoint("LEFT", control, "LEFT", -LABELS, 0)
+        return control, label
+    end
+    local function Last(row, text, control)
+        control:SetPoint("TOPRIGHT", -INSET, Top(row))
+        local label = Label(card, text)
+        label:SetPoint("RIGHT", control, "LEFT", -10, 0)
+        return control, label
+    end
+
+    local rides
+    self.served, rides = Last(1, "Total rides", Flat.Input(card, SHORT, CONTROL, function(text)
         if tonumber(text) then Summons.Wuber:SetServed(tonumber(text)) end
-    end, false, 5)
+    end, false, 5))
     self.served:SetNumeric(true)
-    self.served:SetPoint("RIGHT", every, "LEFT", -20, 0)
     function self.served:Reset() self:SetText(tostring(Summons.Wuber:Served())) end
-    local served = Label(card, "Total rides")
-    served:SetPoint("RIGHT", self.served, "LEFT", -10, 0)
-    local name = Label(card, "Your name")
-    name:SetPoint("LEFT", card, "TOPLEFT", INSET, -INSET - CONTROL / 2)
-    self.title = Flat.Input(card, 150, CONTROL, function(text)
+    self.title = First(1, "Your name", Flat.Input(card, SHORT, CONTROL, function(text)
         local blocked = Summons.Wuber:SetName(text)
         self.blocked:SetText(blocked and "Blocked: " .. blocked or "")
-    end, false, 24)
-    self.title:SetPoint("LEFT", card, "TOPLEFT", INSET + OFFER_LABELS, -INSET - CONTROL / 2)
-    self.title:SetPoint("RIGHT", served, "LEFT", -20, 0)
+    end, false, 24))
+    self.title:SetPoint("RIGHT", rides, "LEFT", -20, 0)
     self.title.hint:SetText(Summons.NameOf("player") or "")
     self.title:HookScript("OnEditFocusGained", function() self.blocked:SetText("") end)
     function self.title:Reset() self:SetText(Summons.Wuber:Name()) end
-    self.inputs[#self.inputs + 1] = self.title
-    self.inputs[#self.inputs + 1] = self.served
-end
 
--- Prices that follow the other drivers, and below it what riders of an unknown channel
--- are told: the second and the third row of your offer.
-function settings:CreateAuto(card)
-    local row = -INSET - CONTROL - BETWEEN
-    self.auto = Flat.Button(card, "", 84, CONTROL, "soft", AutoMenu)
-    self.auto:SetPoint("LEFT", self.title, "LEFT", 0, -CONTROL - BETWEEN)
-    Flat.Icon(self.auto, "down", 12):SetPoint("RIGHT", -8, 0)
-    Label(card, "Auto price"):SetPoint("LEFT", card, "TOPLEFT", INSET, row - CONTROL / 2)
-    self.range = {}
-    for key, over in pairs({ least = self.served, most = self.pace }) do
-        local input = Flat.Input(card, over:GetWidth(), CONTROL, function(text)
+    local function Limit(key)
+        local input = Flat.Input(card, SHORT, CONTROL, function(text)
             local price = Summons.ReadPrice(text)
             if price then Wuber:SetAutoRange(key == "least" and price or nil, key == "most" and price or nil) end
         end, false, 8)
-        input:SetPoint("TOPLEFT", over, "BOTTOMLEFT", 0, -BETWEEN)
         function input:Reset() self:SetText(Money(addon.db.summons.follow[key])) end
-        local label = Label(card, key == "least" and "Lowest" or "Highest")
-        label:SetPoint("RIGHT", input, "LEFT", -10, 0)
-        self.range[#self.range + 1], self.range[#self.range + 2] = input, label
-        self.inputs[#self.inputs + 1] = input
+        return input
     end
-    self.unknown = Flat.Button(card, "", 160, CONTROL, "soft", OnUnknown)
-    self.unknown:SetPoint("TOPLEFT", self.auto, "BOTTOMLEFT", 0, -BETWEEN)
-    Flat.Icon(self.unknown, "down", 12):SetPoint("RIGHT", -8, 0)
-    Label(card, "Unknown channel"):SetPoint("LEFT", card, "TOPLEFT", INSET, 2 * row + INSET - CONTROL / 2)
+    self.auto = First(2, "Auto price", Dropdown(card, 84, AutoMenu))
+    local after, lowest, highest
+    self.raise, after = Last(2, "Raise after", Dropdown(card, SHORT, OnRaise))
+    local least, most = Limit("least"), Limit("most")
+    least, lowest = First(3, "Lowest", least)
+    most, highest = Last(3, "Highest", most)
+    self.followed = { self.raise, after, least, lowest, most, highest }
+
+    self.unknown = First(4, "If channel unknown", Dropdown(card, 160, OnUnknown))
+    self.pace = Last(4, "Send every", Dropdown(card, SHORT, OnPace))
+    for _, input in ipairs({ self.title, self.served, least, most }) do self.inputs[#self.inputs + 1] = input end
 end
 
 function settings:CreateAlerts(card)
@@ -1348,25 +1364,25 @@ end
 function settings:Create(frame)
     self.inputs = {}
     self:CreatePost(Group(frame, "Chat post", 0, 0, WIDTH, 1))
-    self:CreateMessages(Group(frame, "Messages", 0, 86, WIDTH, #MESSAGES))
-    local offer = Group(frame, "Offer", 0, 274, WIDTH, 3)
-    self:CreateOffer(offer)
-    self:CreateAuto(offer)
-    self:CreateAlerts(Group(frame, "Alerts", 0, 428, 452, 1))
-    self:CreateHotkey(Group(frame, "Hotkey", 0, 514, 228, 1))
-    local ignored = Group(frame, "Ignored", 464, 428, WIDTH - 464, 1)
-    self.ignored = Flat.Button(ignored, "", WIDTH - 464 - 2 * INSET, CONTROL, "soft", function(button) OnIgnored(button) end)
+    self:CreateMessages(Group(frame, "Messages", 0, 79, WIDTH, #MESSAGES))
+    self:CreateOffer(Group(frame, "Offer", 0, 260, WIDTH, 4))
+    self:CreateAlerts(Group(frame, "Alerts", 0, 441, 452, 1))
+    self:CreateHotkey(Group(frame, "Hotkey", 0, 520, 228, 1))
+    local ignored = Group(frame, "Ignored", 464, 441, WIDTH - 464, 1)
+    self.ignored = Dropdown(ignored, WIDTH - 464 - 2 * INSET, function(button) OnIgnored(button) end)
     self.ignored:SetPoint("LEFT", INSET, 0)
-    Flat.Icon(self.ignored, "down", 12):SetPoint("RIGHT", -8, 0)
     -- Your class never changes, so others don't even get the group.
     if select(2, UnitClass("player")) == "WARLOCK" then
-        self:CreateShards(Group(frame, "Soul Shards", 240, 514, WIDTH - 240, 1))
+        self:CreateShards(Group(frame, "Soul Shards", 240, 520, WIDTH - 240, 1))
     end
 end
 
 function settings:Draw()
     for _, input in ipairs(self.inputs) do
-        if not input:HasFocus() then input:Reset() end
+        if not input:HasFocus() then
+            input:Reset()
+            input:SetCursorPosition(0)
+        end
     end
     if self.shards then self:DrawShards() end
     self.announce:SetOn(addon.db.summons.announce)
@@ -1377,7 +1393,8 @@ function settings:Draw()
     self.pace:SetText(PaceText(Summons.Wuber:Pace()))
     self.auto:SetText(ModeText())
     self.unknown:SetText(UNKNOWN[addon.db.summons.unknown == "lowest" and 2 or 1].text)
-    for _, part in ipairs(self.range) do part:SetAlpha(addon.db.summons.follow.mode and 1 or 0.4) end
+    self.raise:SetText(PaceText(Wuber:RaiseAfter()))
+    for _, part in ipairs(self.followed) do part:SetAlpha(addon.db.summons.follow.mode and 1 or 0.4) end
     self.ignored:SetText(tostring(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
     self.post:SetText(wait > 0 and wait .. " s" or "Post")
