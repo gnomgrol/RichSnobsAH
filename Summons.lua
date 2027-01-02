@@ -169,10 +169,10 @@ function Summons.Brief(price)
 end
 
 -- Your text with "{place}", "{price}" and "{name}" filled in; "{dest}" is
--- Wuber's word for the place.
-function Summons:Fill(text, ride)
+-- Wuber's word for the place. full: the name with the surname.
+function Summons:Fill(text, ride, full)
     local words = { place = self:Place(), dest = self:Place(), price = Summons.Brief(ride and ride.price or Settings().price),
-        name = ride and ride.name:match("^%S+") or "" }
+        name = ride and (full and ride.name or ride.name:match("^%S+")) or "" }
     return (text:gsub("{(%a+)}", words))
 end
 
@@ -1174,7 +1174,7 @@ local function Announce(ride)
         return
     end
     ride.announced = now
-    pcall(C_ChatInfo.SendChatMessage, Summons:Fill(settings.texts.group, ride), IsInRaid() and "RAID" or "PARTY")
+    pcall(C_ChatInfo.SendChatMessage, Summons:Fill(settings.texts.group, ride, true), IsInRaid() and "RAID" or "PARTY")
 end
 
 local function Started()

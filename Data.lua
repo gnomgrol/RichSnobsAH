@@ -105,7 +105,7 @@ local function Defaults()
                            -- also, once found out:
                            -- afkAfter = the idle seconds the game marks you AFK after, and
                            -- mouseCounts = whether moving the mouse keeps you from it (Wuber.lua)
-        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60, own = {}, announce = true,
+        summons = { price = 30000, clickers = {}, log = {}, hours = {}, rides = 0, gold = 0, kinds = {}, sells = {}, served = {}, name = "", ignored = {}, strays = {}, record = {}, pace = 60, own = {}, announce = true, joinSound = true,
             texts = { advert = "wts summon to {place} {price}, whisper inv", greet = "", group = "Summoning {name}", thanks = "ty!", tip = "" } },
                            -- selling summons without Wuber (Summons.lua): price, copper;
                            -- clickers[place in lower case] = their names; rides and gold: how
@@ -123,7 +123,8 @@ local function Defaults()
                            -- goes out again, for both see SummonsWuber.lua; texts: what
                            -- you post and whisper, "" for nothing, tip when they paid
                            -- more than you asked, group = what your group reads when you
-                           -- summon somebody, while announce is on; own = your prices on
+                           -- summon somebody, while announce is on; joinSound = whether a
+                           -- rider who joins is heard; own = your prices on
                            -- single channels, see Summons.lua;
                            -- also: place = where you summon to, nil for where you stand; post =
                            -- the chat channel you post in; key = the hotkey that clicks the

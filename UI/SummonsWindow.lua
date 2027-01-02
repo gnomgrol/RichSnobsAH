@@ -861,11 +861,13 @@ addon:Listen("SUMMONS_TICK", function()
 end)
 
 local function Call(sound)
-    PlaySound(sound, "Master")
+    if sound then PlaySound(sound, "Master") end
     if FlashClientIcon then FlashClientIcon() end
 end
--- A new customer is in your group.
-addon:Listen("SUMMONS_JOINED", function() Call(SOUNDKIT and SOUNDKIT.READY_CHECK or 8960) end)
+-- A new customer is in your group; without the sound the game still flashes in the taskbar.
+addon:Listen("SUMMONS_JOINED", function()
+    Call(addon.db.summons.joinSound and (SOUNDKIT and SOUNDKIT.READY_CHECK or 8960))
+end)
 addon:Listen("SUMMONS_UNPAID", function(ride)
     UIErrorsFrame:AddMessage(ride.name .. ": not paid", 1, 0.82, 0)
     Call(SOUNDKIT and SOUNDKIT.RAID_WARNING or 8959)

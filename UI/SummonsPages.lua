@@ -1203,6 +1203,8 @@ function settings:CreateAlerts(card)
     self.undercut:SetPoint("LEFT", INSET, 0)
     self.afk = Flat.Switch(card, "AFK", function(on) addon.db.wuber.afkAlert = on end)
     self.afk:SetPoint("LEFT", self.undercut.label, "RIGHT", 24, 0)
+    self.joined = Flat.Switch(card, "New rider sound", function(on) addon.db.summons.joinSound = on end)
+    self.joined:SetPoint("LEFT", self.afk.label, "RIGHT", 24, 0)
 end
 
 function settings:CreateHotkey(card)
@@ -1229,13 +1231,11 @@ end
 -- All your shards to the bank or back.
 function settings:CreateShards(card)
     self.shards = card
-    self.toBank = Flat.Button(card, "", 140, CONTROL, "soft", function() Summons:MoveShards(true) end)
+    self.toBank = Flat.Button(card, "", 143, CONTROL, "soft", function() Summons:MoveShards(true) end)
     self.toBank:SetPoint("LEFT", INSET, 0)
-    self.toBags = Flat.Button(card, "", 140, CONTROL, "soft", function() Summons:MoveShards(false) end)
+    self.toBags = Flat.Button(card, "", 143, CONTROL, "soft", function() Summons:MoveShards(false) end)
     self.toBags:SetPoint("LEFT", self.toBank, "RIGHT", BETWEEN, 0)
-    self.moved = Flat.Text(card, 12, C.dim)
-    self.moved:SetPoint("LEFT", self.toBags, "RIGHT", 12, 0)
-    self.moved:SetPoint("RIGHT", -INSET, 0)
+    self.moved = card.note
 end
 
 function settings:DrawShards()
@@ -1256,15 +1256,15 @@ function settings:Create(frame)
     self:CreatePost(Group(frame, "Chat post", 0, 0, WIDTH, 1))
     self:CreateMessages(Group(frame, "Messages", 0, 90, WIDTH, #MESSAGES))
     self:CreateOffer(Group(frame, "Offer", 0, 282, WIDTH, 1))
-    self:CreateAlerts(Group(frame, "Alerts", 0, 372, 212, 1))
-    self:CreateHotkey(Group(frame, "Hotkey", 224, 372, 228, 1))
+    self:CreateAlerts(Group(frame, "Alerts", 0, 372, 452, 1))
+    self:CreateHotkey(Group(frame, "Hotkey", 0, 462, 228, 1))
     local ignored = Group(frame, "Ignored", 464, 372, WIDTH - 464, 1)
     self.ignored = Flat.Button(ignored, "", WIDTH - 464 - 2 * INSET, CONTROL, "soft", function(button) OnIgnored(button) end)
     self.ignored:SetPoint("LEFT", INSET, 0)
     Flat.Icon(self.ignored, "down", 12):SetPoint("RIGHT", -8, 0)
     -- Your class never changes, so others don't even get the group.
     if select(2, UnitClass("player")) == "WARLOCK" then
-        self:CreateShards(Group(frame, "Soul Shards", 0, 462, WIDTH, 1))
+        self:CreateShards(Group(frame, "Soul Shards", 240, 462, WIDTH - 240, 1))
     end
 end
 
@@ -1277,6 +1277,7 @@ function settings:Draw()
     self.group:SetAlpha(addon.db.summons.announce and 1 or 0.4)
     self.undercut:SetOn(addon.db.wuber.alert)
     self.afk:SetOn(addon.db.wuber.afkAlert)
+    self.joined:SetOn(addon.db.summons.joinSound)
     self.pace:SetText(PaceText(Summons.Wuber:Pace()))
     self.ignored:SetText(tostring(#Summons:Ignored()))
     local channel, wait = Summons.Chat:Channel(), Summons.Chat:PostWait()
